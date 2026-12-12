@@ -136,21 +136,23 @@ export default function App() {
       : 'Offline Mode';
 
   return (
-    <div className="cbboss-canvas flex h-screen w-screen overflow-hidden text-neutral-100">
-      {/* Mobile Sidebar Backdrop */}
-      {mobileNavOpen && (
-        <div
-          className="fixed inset-0 z-40 bg-black/70 backdrop-blur-sm md:hidden"
-          onClick={() => setMobileNavOpen(false)}
-        />
-      )}
+    <div className="cbboss-stage text-neutral-100">
+      <div className="cbboss-frame">
+        <div className="cbboss-core flex min-w-0 flex-1 overflow-hidden text-neutral-100">
+          {/* Mobile Sidebar Backdrop */}
+          {mobileNavOpen && (
+            <div
+              className="absolute inset-0 z-40 bg-black/70 backdrop-blur-sm md:hidden"
+              onClick={() => setMobileNavOpen(false)}
+            />
+          )}
 
-      {/* Primary Sidebar Navigation */}
-      <aside
-        className={`${
-          mobileNavOpen ? 'translate-x-0' : '-translate-x-full'
-        } fixed inset-y-0 left-0 z-50 flex w-60 shrink-0 flex-col border-r border-white/[0.08] bg-[#080808]/95 backdrop-blur-xl transition-transform duration-200 md:static md:translate-x-0`}
-      >
+          {/* Primary Sidebar Navigation */}
+          <aside
+            className={`${
+              mobileNavOpen ? 'translate-x-0' : '-translate-x-full'
+            } absolute inset-y-0 left-0 z-50 flex w-60 shrink-0 flex-col border-r border-white/[0.08] bg-[#080808] transition-transform duration-200 md:static md:translate-x-0`}
+          >
         <div className="flex h-14 items-center justify-between border-b border-white/[0.08] px-5">
           <button
             type="button"
@@ -158,19 +160,31 @@ export default function App() {
               setActiveTab('chat');
               setMobileNavOpen(false);
             }}
-            className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0"
+            className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 transition-opacity hover:opacity-90"
           >
-            <span className="flex h-6 w-6 items-center justify-center rounded border border-white/25 bg-white text-[11px] font-bold tracking-tighter text-black">
-              CB
+            <span className="flex h-7 w-7 items-center justify-center rounded-md border border-white/25 bg-white/[0.06]">
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                className="h-3.5 w-3.5 text-white"
+                aria-hidden="true"
+              >
+                <path
+                  d="M12 2.75L20.25 7.5V16.5L12 21.25L3.75 16.5V7.5L12 2.75Z"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                />
+                <circle cx="12" cy="12" r="2" fill="currentColor" />
+              </svg>
             </span>
-            <span className="font-display text-sm font-bold tracking-tight text-white">
+            <span className="cbboss-wordmark font-display text-sm font-bold tracking-tight">
               CBBOSS AI
             </span>
           </button>
           <button
             type="button"
             onClick={() => setMobileNavOpen(false)}
-            className="rounded p-1 text-neutral-400 hover:text-white md:hidden"
+            className="rounded-md p-1 text-neutral-400 transition-colors hover:bg-white/10 hover:text-white md:hidden"
             aria-label="Close navigation"
           >
             <X className="h-4 w-4" />
@@ -202,7 +216,7 @@ export default function App() {
                 }}
                 className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                   active
-                    ? 'bg-white text-black'
+                    ? 'btn-primary-silver font-semibold'
                     : 'text-neutral-400 hover:bg-white/[0.05] hover:text-white'
                 }`}
               >
@@ -231,14 +245,14 @@ export default function App() {
       </aside>
 
       {/* Main Content Shell */}
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-w-0 flex-1 flex-col bg-[#050505]">
         {/* Clean Single-Row Top Bar */}
-        <header className="flex h-14 shrink-0 items-center justify-between gap-8 border-b border-white/[0.08] bg-black/40 px-4 backdrop-blur-xl sm:px-6">
+        <header className="flex h-14 shrink-0 items-center justify-between gap-8 border-b border-white/[0.08] bg-[#070707] px-4 sm:px-6">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
-              className="rounded-md p-1.5 text-neutral-300 hover:bg-white/10 md:hidden"
+              className="rounded-md p-1.5 text-neutral-300 transition-colors hover:bg-white/10 hover:text-white md:hidden"
               aria-label="Open navigation"
             >
               <Menu className="h-5 w-5" />
@@ -251,13 +265,9 @@ export default function App() {
           <button
             type="button"
             onClick={() => setActiveTab('engine')}
-            className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-neutral-200 transition-colors hover:border-white/30 hover:text-white whitespace-nowrap shrink-0"
+            className="btn-glass inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0"
           >
-            <span
-              className={
-                engineHealth?.connected ? 'text-emerald-400' : 'text-amber-400'
-              }
-            >
+            <span className={engineHealth?.connected ? 'text-white' : 'text-neutral-500'}>
               {engineHealth?.connected ? '●' : '○'}
             </span>
             <span className="max-w-[280px] truncate">{engineLabel}</span>
@@ -315,7 +325,9 @@ export default function App() {
               }}
             />
           )}
-        </main>
+            </main>
+          </div>
+        </div>
       </div>
     </div>
   );

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   AdapterKind,
@@ -279,14 +280,56 @@ function defaultTrainingSamples(): TrainingSample[] {
   ];
 }
 
+function isDirectoryWritable(dirPath: string): boolean {
+  try {
+    if (!fs.existsSync(dirPath)) {
+      fs.mkdirSync(dirPath, { recursive: true });
+    }
+    const probe = path.join(dirPath, `.write-probe-${process.pid}.tmp`);
+    fs.writeFileSync(probe, '', 'utf8');
+    fs.unlinkSync(probe);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export class JsonFileStorage implements StorageAdapter {
   private dataDir: string;
 
   constructor(dataDir?: string) {
-    this.dataDir = path.resolve(dataDir || process.env.CBBOSS_DATA_DIR || './data');
-    if (!fs.existsSync(this.dataDir)) {
-      fs.mkdirSync(this.dataDir, { recursive: true });
+    const explicit = dataDir || process.env.CBBOSS_DATA_DIR;
+    const defaultDir = path.resolve(explicit || './data');
+
+    if (explicit || (!process.env.VERCEL && isDirectoryWritable(defaultDir))) {
+      this.dataDir = defaultDir;
+      if (!fs.existsSync(this.dataDir)) {
+        fs.mkdirSync(this.dataDir, { recursive: true });
+      }
+      return;
     }
+
+    // Serverless environments (such as Vercel) mount deployment files read-only;
+    // seed bundled JSON data into a writable temp directory.
+    const tmpDataDir = path.join(os.tmpdir(), 'cbboss-data');
+    if (!fs.existsSync(tmpDataDir)) {
+      fs.mkdirSync(tmpDataDir, { recursive: true });
+    }
+    if (fs.existsSync(defaultDir)) {
+      for (const entry of fs.readdirSync(defaultDir)) {
+        if (!entry.endsWith('.json')) continue;
+        const src = path.join(defaultDir, entry);
+        const dst = path.join(tmpDataDir, entry);
+        if (!fs.existsSync(dst)) {
+          try {
+            fs.copyFileSync(src, dst);
+          } catch {
+            // Ignore seed copy failure; StorageAdapter will fall back to code defaults
+          }
+        }
+      }
+    }
+    this.dataDir = tmpDataDir;
   }
 
   private readJson<T>(fileName: string, fallback: () => T): T {

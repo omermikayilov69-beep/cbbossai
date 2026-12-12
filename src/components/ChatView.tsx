@@ -414,11 +414,11 @@ export function ChatView({
     Boolean(activeConv?.messages.some((m) => m.role === 'user'));
 
   return (
-    <div className="flex h-full min-h-0 flex-1 overflow-hidden">
+    <div className="relative flex h-full min-h-0 flex-1 overflow-hidden">
       {/* Persistent Conversation Memory Rail */}
       <aside
         className={`${
-          showHistoryMobile ? 'fixed inset-y-0 left-0 z-40 flex w-72 bg-[#0a0a0a]' : 'hidden'
+          showHistoryMobile ? 'absolute inset-y-0 left-0 z-40 flex w-72 bg-[#0a0a0a]' : 'hidden'
         } lg:static lg:flex lg:w-64 xl:w-72 shrink-0 flex-col border-r border-white/[0.08] bg-white/[0.015]`}
       >
         <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] px-4 py-3">
@@ -577,7 +577,7 @@ export function ChatView({
         {(!isEngineConfigured || (engineHealth && !engineHealth.connected)) && (
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-white/[0.03] px-4 py-2.5 sm:px-6">
             <div className="flex items-center gap-2.5 text-xs text-neutral-300 min-w-0">
-              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+              <AlertTriangle className="h-4 w-4 shrink-0 text-neutral-200" />
               <span className="truncate">
                 {!isEngineConfigured
                   ? 'Offline mode. Messages still save to memory and run real local RAG retrieval—zero fake AI answers are generated.'
@@ -602,21 +602,40 @@ export function ChatView({
         <div className="flex-1 overflow-y-auto px-4 py-6 sm:px-8">
           <div className="mx-auto max-w-3xl space-y-6">
             {(!activeConv || activeConv.messages.length === 0) && !streaming ? (
-              <div className="py-12 sm:py-20">
-                <p className="text-xs font-medium text-neutral-400">
-                  Independent Open-Source Architecture ·{' '}
-                  {engineConfig?.modelName
-                    ? `${adapterDisplayName} · ${engineConfig.modelName}`
-                    : 'Offline Mode'}
-                </p>
-                <h2 className="mt-3 text-3xl font-semibold tracking-tight text-white sm:text-4xl">
-                  CBBOSS AI Console
-                </h2>
-                <p className="mt-3 max-w-xl text-sm leading-relaxed text-neutral-400">
+              <div className="py-10 sm:py-16">
+                <div className="flex items-center gap-3.5">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-white/20 bg-white/[0.04]">
+                    <svg
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      className="h-5 w-5 text-white"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M12 2.75L20.25 7.5V16.5L12 21.25L3.75 16.5V7.5L12 2.75Z"
+                        stroke="currentColor"
+                        strokeWidth="1.5"
+                      />
+                      <circle cx="12" cy="12" r="2" fill="currentColor" />
+                    </svg>
+                  </div>
+                  <div>
+                    <p className="text-xs font-medium text-neutral-400">
+                      Independent Open-Source Architecture ·{' '}
+                      {engineConfig?.modelName
+                        ? `${adapterDisplayName} · ${engineConfig.modelName}`
+                        : 'Offline Mode'}
+                    </p>
+                    <h2 className="cbboss-wordmark mt-0.5 text-3xl font-bold tracking-tight sm:text-4xl">
+                      CBBOSS AI
+                    </h2>
+                  </div>
+                </div>
+                <p className="mt-4 max-w-xl text-sm leading-relaxed text-neutral-400">
                   Powered by replaceable zero-cost open-source coding models (OpenRouter{' '}
-                  <code className="font-mono">:free</code>, Groq Free Tier, optional Hugging Face,
-                  or self-hosted runtimes) with zero paid APIs. Every message uses persistent memory
-                  and live hybrid BM25 knowledge retrieval.
+                  <code className="font-mono text-neutral-200">:free</code>, Groq Free Tier, optional
+                  Hugging Face, or self-hosted runtimes) with zero paid APIs. Every message uses
+                  persistent memory and live hybrid BM25 knowledge retrieval.
                 </p>
 
                 <div className="mt-8 grid gap-2.5 sm:grid-cols-2">
@@ -634,7 +653,9 @@ export function ChatView({
                         {item.mode === 'roblox' ? 'Roblox Luau' : item.mode}
                       </div>
                       <div className="mt-1 text-sm font-medium text-white">{item.label}</div>
-                      <p className="mt-1 line-clamp-2 text-xs text-neutral-400">{item.prompt}</p>
+                      <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-neutral-400">
+                        {item.prompt}
+                      </p>
                     </button>
                   ))}
                 </div>
@@ -703,10 +724,10 @@ export function ChatView({
                         )}
                       </div>
                     ) : msg.role === 'system_notice' ? (
-                      <div className="rounded-lg border border-amber-500/30 bg-amber-500/[0.04] p-4">
+                      <div className="glass-surface rounded-xl p-4">
                         <div className="flex items-start justify-between gap-3">
                           <div className="flex items-start gap-2.5">
-                            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-white" />
                             <div className="space-y-1.5">
                               <p className="text-sm font-medium text-white">
                                 {msg.noticeCode === 'engine_auth_required'
@@ -725,7 +746,7 @@ export function ChatView({
                           <button
                             type="button"
                             onClick={onOpenEngineSetup}
-                            className="rounded-md bg-white px-3 py-1.5 text-xs font-medium text-black transition-colors hover:bg-neutral-200 whitespace-nowrap shrink-0"
+                            className="btn-primary-silver rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
                           >
                             {msg.noticeCode === 'engine_auth_required' || msg.noticeCode === 'engine_error'
                               ? 'Engine Settings'
@@ -901,10 +922,10 @@ export function ChatView({
                                   <span
                                     className={
                                       r.errors > 0
-                                        ? 'text-red-400'
+                                        ? 'text-white font-semibold'
                                         : r.warnings > 0
-                                          ? 'text-amber-400'
-                                          : 'text-emerald-400'
+                                          ? 'text-neutral-200 font-medium'
+                                          : 'text-neutral-400'
                                     }
                                   >
                                     {r.errors} errors, {r.warnings} warnings
@@ -952,12 +973,12 @@ export function ChatView({
         <div className="border-t border-white/[0.08] bg-black/50 px-4 py-3.5 sm:px-8">
           <div className="mx-auto max-w-3xl">
             {errorMsg && (
-              <div className="mb-2.5 flex items-center justify-between gap-2 rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+              <div className="mb-2.5 flex items-center justify-between gap-2 rounded-lg border border-white/25 bg-white/[0.06] px-3 py-2 text-xs text-neutral-100">
                 <span>{errorMsg}</span>
                 <button
                   type="button"
                   onClick={() => setErrorMsg(null)}
-                  className="text-red-300 hover:text-white"
+                  className="text-neutral-300 transition-colors hover:text-white"
                   aria-label="Dismiss error"
                 >
                   <X className="h-3.5 w-3.5" />
@@ -1046,7 +1067,7 @@ export function ChatView({
                   <button
                     type="button"
                     onClick={handleStop}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/25 bg-white/10 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-white/20 whitespace-nowrap shrink-0"
+                    className="btn-glass inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0"
                   >
                     <Square className="h-3 w-3 fill-current" />
                     <span>Stop</span>
@@ -1056,7 +1077,7 @@ export function ChatView({
                     type="button"
                     onClick={() => void runStream({ promptText: draft })}
                     disabled={!draft.trim() && attachments.length === 0}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3.5 py-1.5 text-xs font-semibold text-black transition-colors hover:bg-neutral-200 disabled:cursor-not-allowed disabled:opacity-35 whitespace-nowrap shrink-0"
+                    className="btn-primary-silver inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-35 disabled:shadow-none whitespace-nowrap shrink-0"
                   >
                     <ArrowUp className="h-3.5 w-3.5" />
                     <span>Send</span>

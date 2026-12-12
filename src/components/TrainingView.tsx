@@ -195,7 +195,7 @@ export function TrainingView({ onDataChanged }: TrainingViewProps) {
         )}
 
         {errorMsg && (
-          <div className="flex items-center justify-between rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-200">
+          <div className="flex items-center justify-between rounded-lg border border-white/25 bg-white/[0.06] px-4 py-2.5 text-xs text-white">
             <span>{errorMsg}</span>
             <button type="button" onClick={() => setErrorMsg(null)}>
               <X className="h-3.5 w-3.5" />
@@ -329,7 +329,7 @@ export function TrainingView({ onDataChanged }: TrainingViewProps) {
                           onClick={() => void handleToggleVerified(s)}
                           className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] transition-colors ${
                             s.verified
-                              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                              ? 'border-white/40 bg-white/[0.12] text-white'
                               : 'border-white/15 text-neutral-400 hover:text-white'
                           }`}
                         >
@@ -619,8 +619,8 @@ export function TrainingView({ onDataChanged }: TrainingViewProps) {
               <div
                 className={`rounded-lg border p-4 text-xs ${
                   validationResult.valid
-                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-                    : 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                    ? 'border-white/30 bg-white/[0.06] text-white'
+                    : 'border-white/20 bg-white/[0.03] text-neutral-200'
                 }`}
               >
                 <div className="font-semibold tabular-nums">

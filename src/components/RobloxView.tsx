@@ -151,7 +151,7 @@ export function RobloxView({ onImportedToWorkspace }: RobloxViewProps) {
 
               <div className="space-y-2.5">
                 {!audit || audit.findings.length === 0 ? (
-                  <div className="glass-surface flex items-center gap-3 rounded-xl p-5 text-sm text-emerald-400">
+                  <div className="glass-surface flex items-center gap-3 rounded-xl p-5 text-sm text-white">
                     <ShieldCheck className="h-5 w-5 shrink-0" />
                     <span>Zero static rule violations detected in this script.</span>
                   </div>
@@ -165,9 +165,9 @@ export function RobloxView({ onImportedToWorkspace }: RobloxViewProps) {
                         <span
                           className={
                             f.severity === 'error'
-                              ? 'font-semibold text-red-400'
+                              ? 'font-semibold text-white'
                               : f.severity === 'warning'
-                                ? 'font-semibold text-amber-400'
+                                ? 'font-medium text-neutral-200'
                                 : 'text-neutral-400'
                           }
                         >
@@ -193,7 +193,7 @@ export function RobloxView({ onImportedToWorkspace }: RobloxViewProps) {
         ) : (
           <div className="space-y-5">
             {importedMsg && (
-              <div className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-300">
+              <div className="flex items-center gap-2 rounded-lg border border-white/25 bg-white/[0.06] px-4 py-2.5 text-xs text-white">
                 <CheckCircle2 className="h-4 w-4 shrink-0" />
                 <span>{importedMsg}</span>
               </div>

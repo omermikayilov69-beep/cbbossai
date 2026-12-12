@@ -233,7 +233,7 @@ export function KnowledgeView({ onDataChanged }: KnowledgeViewProps) {
         </div>
 
         {errorMsg && (
-          <div className="flex items-center justify-between rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-200">
+          <div className="flex items-center justify-between rounded-lg border border-white/25 bg-white/[0.06] px-4 py-2.5 text-xs text-white">
             <span>{errorMsg}</span>
             <button type="button" onClick={() => setErrorMsg(null)} aria-label="Dismiss error">
               <X className="h-4 w-4" />

@@ -13,7 +13,7 @@
   #root {
     height: 100%;
     background-color: #050505;
-    color: #f5f5f5;
+    color: #f4f4f5;
     font-family: var(--font-sans);
     letter-spacing: 0.005em;
   }
@@ -35,26 +35,155 @@
   }
 }
 
-/* Monochrome 4K-inspired subtle architectural surface lighting */
-.cbboss-canvas {
-  background-color: #050505;
-  background-image:
-    radial-gradient(ellipse 80% 45% at 50% -10%, rgba(255, 255, 255, 0.055), transparent 70%),
-    linear-gradient(180deg, rgba(255, 255, 255, 0.015) 0%, transparent 28%);
+/* ============================================================================
+   CBBOSS AI — Clean Monochrome (#050505) Layout & Perimeter Light Border
+   Strictly black (#050505), dark gray, silver, and crisp white (#FFFFFF)
+   ============================================================================ */
+:root {
+  --frame-gutter: 6px;
+  --frame-radius: 12px;
 }
 
+@media (min-width: 640px) {
+  :root {
+    --frame-gutter: 8px;
+    --frame-radius: 14px;
+  }
+}
+
+@property --cbboss-border-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+.cbboss-stage {
+  display: flex;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  padding: var(--frame-gutter);
+  background-color: #050505;
+  overflow: hidden;
+}
+
+/* Main container with a thin, masked perimeter-only animated white/silver border */
+.cbboss-frame {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  padding: 1.5px;
+  border-radius: var(--frame-radius);
+  background-color: #050505;
+  box-shadow:
+    0 20px 60px -16px rgba(0, 0, 0, 0.9),
+    0 0 0 1px rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.cbboss-frame::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 0;
+  background: conic-gradient(
+    from var(--cbboss-border-angle),
+    rgba(255, 255, 255, 0.1) 0deg,
+    rgba(255, 255, 255, 0.1) 295deg,
+    rgba(212, 212, 216, 0.36) 325deg,
+    rgba(255, 255, 255, 0.88) 348deg,
+    rgba(212, 212, 216, 0.36) 356deg,
+    rgba(255, 255, 255, 0.1) 360deg
+  );
+  animation: cbboss-border-travel 10s linear infinite;
+}
+
+@keyframes cbboss-border-travel {
+  from {
+    --cbboss-border-angle: 0deg;
+  }
+  to {
+    --cbboss-border-angle: 360deg;
+  }
+}
+
+/* Solid #050505 inner shell — zero gradients or light leaks over content */
+.cbboss-core {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border-radius: calc(var(--frame-radius) - 1.5px);
+  background-color: #050505;
+}
+
+/* Crisp silver display accent for the CBBOSS AI wordmark */
+.cbboss-wordmark {
+  background: linear-gradient(180deg, #ffffff 20%, #d4d4d8 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* Subtle dark-gray monochrome surfaces */
 .glass-surface {
-  background: rgba(16, 16, 16, 0.72);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
-  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(16, 16, 18, 0.85);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 10px 28px -12px rgba(0, 0, 0, 0.85);
 }
 
 .glass-subtle {
   background: rgba(255, 255, 255, 0.025);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+/* Refined interactive monochrome buttons */
+.btn-primary-silver {
+  background: #ffffff;
+  color: #050505;
+  transition:
+    background-color 150ms ease,
+    transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.btn-primary-silver:hover:not(:disabled) {
+  background: #e4e4e7;
+}
+
+.btn-primary-silver:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.btn-glass {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #e4e4e7;
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.btn-glass:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: #ffffff;
+}
+
+.btn-glass:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 /* Minimal monochrome scrollbars */
@@ -68,19 +197,19 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.15);
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.3);
 }
 
 /* Markdown prose styling for chat messages */
 .cbboss-prose {
   font-size: 0.9375rem;
   line-height: 1.65;
-  color: #e5e5e5;
+  color: #e4e4e7;
 }
 
 .cbboss-prose p + p {
@@ -118,7 +247,8 @@
   font-family: var(--font-mono);
   font-size: 0.82em;
   background: rgba(255, 255, 255, 0.08);
-  padding: 0.12rem 0.36rem;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 0.1rem 0.36rem;
   border-radius: 4px;
   color: #fafafa;
 }

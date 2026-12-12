@@ -695,7 +695,7 @@ export function WorkspaceView({ onDataChanged, refreshSignal }: WorkspaceViewPro
             </div>
 
             {errorMsg && (
-              <div className="flex items-center justify-between border-b border-red-500/30 bg-red-500/10 px-4 py-2 text-xs text-red-200">
+              <div className="flex items-center justify-between border-b border-white/20 bg-white/[0.06] px-4 py-2 text-xs text-white">
                 <span>{errorMsg}</span>
                 <button type="button" onClick={() => setErrorMsg(null)}>
                   <X className="h-3.5 w-3.5" />
@@ -823,10 +823,10 @@ export function WorkspaceView({ onDataChanged, refreshSignal }: WorkspaceViewPro
                             key={idx}
                             className="flex items-start justify-between gap-2 rounded border border-white/[0.08] bg-black/50 px-2.5 py-1.5 font-mono text-xs"
                           >
-                            <span className={t.passed ? 'text-emerald-400' : 'text-red-400'}>
+                            <span className={t.passed ? 'text-white' : 'text-neutral-300 font-semibold'}>
                               {t.passed ? 'PASS' : 'FAIL'} · {t.name}
                             </span>
-                            {t.error && <span className="text-red-300">{t.error}</span>}
+                            {t.error && <span className="text-neutral-300">{t.error}</span>}
                           </div>
                         ))}
                       </div>
@@ -844,7 +844,7 @@ export function WorkspaceView({ onDataChanged, refreshSignal }: WorkspaceViewPro
                 {analysisResult && (
                   <div className="space-y-2">
                     {analysisResult.findings.length === 0 ? (
-                      <div className="flex items-center gap-2 text-xs text-emerald-400">
+                      <div className="flex items-center gap-2 text-xs text-white">
                         <CheckCircle2 className="h-4 w-4 shrink-0" />
                         <span>
                           No static issues detected
@@ -861,9 +861,9 @@ export function WorkspaceView({ onDataChanged, refreshSignal }: WorkspaceViewPro
                             <span
                               className={
                                 f.severity === 'error'
-                                  ? 'text-red-400 font-semibold'
+                                  ? 'text-white font-semibold'
                                   : f.severity === 'warning'
-                                    ? 'text-amber-400 font-semibold'
+                                    ? 'text-neutral-200 font-medium'
                                     : 'text-neutral-400'
                               }
                             >

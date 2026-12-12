@@ -156,7 +156,7 @@ export function EngineView({
             type="button"
             onClick={() => void handleTestConnection()}
             disabled={testing}
-            className="inline-flex items-center gap-2 rounded-lg border border-white/20 bg-white/[0.06] px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-white/15 disabled:opacity-50 whitespace-nowrap shrink-0"
+            className="btn-glass inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-medium disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${testing ? 'animate-spin' : ''}`} />
             <span>{testing ? 'Probing...' : 'Test Connection'}</span>
@@ -168,9 +168,9 @@ export function EngineView({
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="flex items-start gap-3">
               {health?.connected ? (
-                <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-400" />
+                <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-white" />
               ) : (
-                <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
+                <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-neutral-400" />
               )}
               <div>
                 <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-white">
@@ -257,7 +257,7 @@ export function EngineView({
                     ) : isCloud ? (
                       <span
                         className={`font-mono text-[10px] ${
-                          item.hasApiKey ? 'text-emerald-400' : 'text-amber-400'
+                          item.hasApiKey ? 'text-white' : 'text-neutral-400'
                         }`}
                       >
                         {item.hasApiKey ? 'Key ready' : `Needs ${item.envVarName}`}
@@ -344,9 +344,9 @@ export function EngineView({
                       <span
                         className={`font-mono text-[11px] ${
                           secretPresent
-                            ? 'text-emerald-400'
+                            ? 'text-white'
                             : isCloudFree
-                              ? 'text-amber-400'
+                              ? 'text-neutral-300'
                               : 'text-neutral-400'
                         }`}
                       >
@@ -524,7 +524,7 @@ export function EngineView({
           <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.08] pt-4">
             <div className="text-xs">
               {feedback && (
-                <span className={feedback.kind === 'ok' ? 'text-emerald-400' : 'text-red-400'}>
+                <span className={feedback.kind === 'ok' ? 'text-white' : 'text-neutral-300'}>
                   {feedback.text}
                 </span>
               )}
@@ -532,7 +532,7 @@ export function EngineView({
             <button
               type="submit"
               disabled={saving}
-              className="inline-flex items-center gap-2 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-black transition-colors hover:bg-neutral-200 disabled:opacity-50 whitespace-nowrap shrink-0"
+              className="btn-primary-silver inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               <Save className="h-3.5 w-3.5" />
               <span>{saving ? 'Saving...' : 'Save Configuration'}</span>
