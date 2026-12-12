@@ -1,0 +1,16 @@
+{
+  "runName": "cbboss-ai-v0.1-lora",
+  "baseModel": "Qwen/Qwen2.5-Coder-7B-Instruct",
+  "method": "qlora",
+  "datasetFormat": "chatml",
+  "loraR": 16,
+  "loraAlpha": 32,
+  "loraDropout": 0.05,
+  "learningRate": 0.0002,
+  "epochs": 3,
+  "batchSize": 2,
+  "gradientAccumulation": 8,
+  "maxSeqLength": 4096,
+  "quantization": "4bit-nf4",
+  "updatedAt": "2026-12-09T17:14:15.119Z"
+}

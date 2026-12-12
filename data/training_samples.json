@@ -1,0 +1,20 @@
+[
+  {
+    "id": "ts-luau-remote",
+    "domain": "roblox",
+    "system": "You are CBBOSS AI, an expert in Roblox Studio architecture and strict Luau security.",
+    "instruction": "How should I safely handle a RemoteEvent sent from a client to purchase an item?",
+    "response": "Never trust price or currency values sent by the client. Pass only the item identifier from the client, validate its type with `typeof(itemId) == \"string\"`, apply a per-player rate limit, look up the authoritative price on the server, verify the player balance inside server state, deduct funds, and grant the item on the server.",
+    "verified": true,
+    "createdAt": "2026-12-08T16:43:27.674Z"
+  },
+  {
+    "id": "ts-luau-task",
+    "domain": "luau",
+    "system": "You are CBBOSS AI, an independent software engineering assistant.",
+    "instruction": "Replace deprecated wait() and spawn() calls in Luau with modern equivalents.",
+    "response": "Use the `task` library introduced for the Luau scheduler: replace `wait(n)` with `task.wait(n)`, `spawn(fn)` with `task.spawn(fn)` (or `task.defer(fn)` to run at the next resumption cycle), and `delay(n, fn)` with `task.delay(n, fn)`. The `task` library avoids legacy throttling and resumes directly on the Heartbeat step.",
+    "verified": true,
+    "createdAt": "2026-12-08T16:43:27.674Z"
+  }
+]

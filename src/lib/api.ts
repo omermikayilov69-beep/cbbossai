@@ -1,0 +1,395 @@
+import type {
+  AdapterKind,
+  AssistantMode,
+  ChatMessage,
+  CodeAnalysisResult,
+  CodeAutoFixResult,
+  Conversation,
+  ConversationSummary,
+  DatasetFormat,
+  EngineConfigPublic,
+  EngineHealthResult,
+  JsonlValidationResult,
+  KnowledgeDocument,
+  KnowledgeDomain,
+  LuauAuditResult,
+  MessageAttachment,
+  MessageCodeVerification,
+  ProjectScaffold,
+  RetrievedChunk,
+  RobloxTemplate,
+  TrainingConfig,
+  TrainingSample,
+  WorkspaceFile,
+} from '../shared/types';
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg =
+      typeof (data as { error?: unknown }).error === 'string'
+        ? (data as { error: string }).error
+        : `Request failed (HTTP ${res.status})`;
+    throw new Error(msg);
+  }
+  return data as T;
+}
+
+export interface AdapterMetadata {
+  kind: AdapterKind;
+  label: string;
+  hosting: string;
+  defaultEndpoint: string;
+  defaultModel: string;
+  recommendedModels: string[];
+  protocol: string;
+  envVarName: string;
+  tokenUrl: string;
+  hasApiKey?: boolean;
+  description: string;
+}
+
+export interface SystemStatus {
+  brand: string;
+  independent: boolean;
+  externalHostedApis: boolean;
+  engine: EngineConfigPublic;
+  counts: {
+    conversations: number;
+    knowledgeDocs: number;
+    knowledgeChunks: number;
+    workspaceFiles: number;
+    trainingSamples: number;
+  };
+}
+
+export interface TrainingStateResponse {
+  config: TrainingConfig;
+  samples: TrainingSample[];
+  scripts: {
+    peftPython: string;
+    axolotlYaml: string;
+    nativeServerPython: string;
+  };
+}
+
+export const api = {
+  getStatus: () => requestJson<SystemStatus>('/api/status'),
+
+  // Engine
+  getAdapters: () => requestJson<{ adapters: AdapterMetadata[] }>('/api/engine/adapters'),
+  getEngineConfig: () => requestJson<{ config: EngineConfigPublic }>('/api/engine/config'),
+  saveEngineConfig: (payload: {
+    adapter: AdapterKind;
+    endpoint: string;
+    modelName: string;
+    systemPrompt: string;
+    maxContextTokens: number;
+    ragEnabledByDefault: boolean;
+    ragTopK: number;
+    timeoutMs: number;
+    autoVerifyCode?: boolean;
+    autoRepairPass?: boolean;
+  }) =>
+    requestJson<{ config: EngineConfigPublic }>('/api/engine/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  checkEngineHealth: (override?: {
+    adapter?: AdapterKind;
+    endpoint?: string;
+    modelName?: string;
+    force?: boolean;
+  }) =>
+    requestJson<EngineHealthResult>('/api/engine/health', {
+      method: 'POST',
+      body: JSON.stringify(override ?? {}),
+    }),
+
+  // Conversations
+  listConversations: () =>
+    requestJson<{ conversations: ConversationSummary[] }>('/api/conversations'),
+  createConversation: (payload?: {
+    title?: string;
+    mode?: AssistantMode;
+    ragEnabled?: boolean;
+  }) =>
+    requestJson<{ conversation: Conversation }>('/api/conversations', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+  getConversation: (id: string) =>
+    requestJson<{ conversation: Conversation }>(`/api/conversations/${encodeURIComponent(id)}`),
+  updateConversation: (
+    id: string,
+    payload: { title?: string; mode?: AssistantMode; ragEnabled?: boolean }
+  ) =>
+    requestJson<{ conversation: Conversation }>(`/api/conversations/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteConversation: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/conversations/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  // Streaming chat
+  streamChat: async (
+    payload: {
+      conversationId: string;
+      message: string;
+      mode?: AssistantMode;
+      ragEnabled?: boolean;
+      attachments?: MessageAttachment[];
+      regenerate?: boolean;
+    },
+    handlers: {
+      signal?: AbortSignal;
+      onRetrieval?: (chunks: RetrievedChunk[]) => void;
+      onToken?: (token: string) => void;
+      onRepairStart?: (info: { errorCount: number; message: string }) => void;
+      onVerification?: (verification: MessageCodeVerification) => void;
+      onNotice?: (message: ChatMessage) => void;
+      onDone?: (data: { message?: ChatMessage; conversation: Conversation }) => void;
+    }
+  ) => {
+    const res = await fetch('/api/chat/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: handlers.signal,
+    });
+
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(
+        (data as { error?: string }).error || `Stream failed (HTTP ${res.status})`
+      );
+    }
+    if (!res.body) {
+      throw new Error('Response stream body was empty.');
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let receivedDone = false;
+    let receivedNotice = false;
+
+    const processBlock = (block: string) => {
+      const lines = block.split(/\r?\n/);
+      let currentEvent = 'message';
+      const dataLines: string[] = [];
+
+      for (const line of lines) {
+        if (line.startsWith('event:')) {
+          currentEvent = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+
+      if (dataLines.length === 0) return;
+      const raw = dataLines.join('\n');
+      try {
+        const parsed = JSON.parse(raw);
+        if (currentEvent === 'retrieval') {
+          handlers.onRetrieval?.(parsed.chunks ?? []);
+        } else if (currentEvent === 'token') {
+          handlers.onToken?.(parsed.token ?? '');
+        } else if (currentEvent === 'repair_start') {
+          handlers.onRepairStart?.(parsed);
+        } else if (currentEvent === 'verification') {
+          handlers.onVerification?.(parsed.verification);
+        } else if (currentEvent === 'notice') {
+          receivedNotice = true;
+          handlers.onNotice?.(parsed.message);
+        } else if (currentEvent === 'done') {
+          receivedDone = true;
+          handlers.onDone?.(parsed);
+        }
+      } catch {
+        // Ignore malformed keepalive frames
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() ?? '';
+
+      for (const block of parts) {
+        if (block.trim()) processBlock(block);
+      }
+    }
+
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const block of buffer.split(/\r?\n\r?\n/)) {
+        if (block.trim()) processBlock(block);
+      }
+    }
+
+    return { receivedDone, receivedNotice };
+  },
+
+  // Knowledge Base
+  listKnowledge: (domain: KnowledgeDomain | 'all' = 'all') =>
+    requestJson<{ documents: KnowledgeDocument[]; totalChunks: number }>(
+      `/api/knowledge?domain=${encodeURIComponent(domain)}`
+    ),
+  addKnowledge: (payload: {
+    title: string;
+    domain: KnowledgeDomain;
+    tags: string[];
+    content: string;
+    source?: 'user' | 'upload';
+    filename?: string;
+  }) =>
+    requestJson<{ document: KnowledgeDocument }>('/api/knowledge', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteKnowledge: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/knowledge/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  resetBuiltinKnowledge: () =>
+    requestJson<{ documents: KnowledgeDocument[] }>('/api/knowledge/reset-builtin', {
+      method: 'POST',
+    }),
+  searchKnowledge: (payload: {
+    query: string;
+    topK?: number;
+    domain?: KnowledgeDomain | 'all';
+  }) =>
+    requestJson<{
+      chunks: RetrievedChunk[];
+      elapsedMs: number;
+      formattedContext: string;
+    }>('/api/knowledge/search', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Workspace
+  listWorkspaceFiles: () =>
+    requestJson<{ files: WorkspaceFile[] }>('/api/workspace/files'),
+  createWorkspaceFile: (payload: { path: string; content: string }) =>
+    requestJson<{ file: WorkspaceFile; overwritten?: boolean }>('/api/workspace/files', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateWorkspaceFile: (id: string, payload: { path?: string; content?: string }) =>
+    requestJson<{ file: WorkspaceFile }>(`/api/workspace/files/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteWorkspaceFile: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/workspace/files/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  listProjectScaffolds: () =>
+    requestJson<{ scaffolds: ProjectScaffold[] }>('/api/workspace/scaffolds'),
+  importProjectScaffold: (id: string) =>
+    requestJson<{ imported: WorkspaceFile[]; totalWorkspaceFiles: number }>(
+      `/api/workspace/scaffolds/${encodeURIComponent(id)}/import`,
+      { method: 'POST' }
+    ),
+
+  // Multi-Language Code Analysis & Transpile
+  analyzeCode: (payload: { code: string; language?: string; filePath?: string }) =>
+    requestJson<CodeAnalysisResult>('/api/code/analyze', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  autoFixCode: (payload: { code: string; language?: string; filePath?: string }) =>
+    requestJson<CodeAutoFixResult>('/api/code/autofix', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  transpileTs: (code: string) =>
+    requestJson<{ ok: boolean; js: string; errors: string[] }>('/api/code/transpile-ts', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+
+  // Roblox Specialist
+  listRobloxTemplates: () =>
+    requestJson<{ templates: RobloxTemplate[] }>('/api/roblox/templates'),
+  auditLuau: (code: string) =>
+    requestJson<LuauAuditResult>('/api/roblox/audit', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+  importRobloxTemplate: (id: string) =>
+    requestJson<{ imported: WorkspaceFile[]; totalWorkspaceFiles: number }>(
+      `/api/roblox/templates/${encodeURIComponent(id)}/import`,
+      { method: 'POST' }
+    ),
+
+  // Training Pipeline
+  getTrainingState: () => requestJson<TrainingStateResponse>('/api/training/state'),
+  saveTrainingConfig: (config: Omit<TrainingConfig, 'updatedAt'>) =>
+    requestJson<{
+      config: TrainingConfig;
+      scripts: TrainingStateResponse['scripts'];
+    }>('/api/training/config', {
+      method: 'PUT',
+      body: JSON.stringify(config),
+    }),
+  addTrainingSample: (payload: {
+    domain: KnowledgeDomain;
+    system: string;
+    instruction: string;
+    response: string;
+    verified?: boolean;
+  }) =>
+    requestJson<{ sample: TrainingSample }>('/api/training/samples', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateTrainingSample: (
+    id: string,
+    payload: { verified?: boolean; instruction?: string; response?: string }
+  ) =>
+    requestJson<{ sample: TrainingSample }>(`/api/training/samples/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteTrainingSample: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/training/samples/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  validateJsonl: (text: string, format: DatasetFormat) =>
+    requestJson<JsonlValidationResult>('/api/training/validate-jsonl', {
+      method: 'POST',
+      body: JSON.stringify({ text, format }),
+    }),
+  importTrainingFromConversations: () =>
+    requestJson<{ added: number; total: number }>('/api/training/import-from-conversations', {
+      method: 'POST',
+    }),
+};
+
+export function triggerDownload(filename: string, content: string, mime = 'text/plain;charset=utf-8') {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}

@@ -1,0 +1,16 @@
+[
+  {
+    "id": "ws-datastore",
+    "path": "ServerScriptService/DataStoreManager.luau",
+    "language": "luau",
+    "updatedAt": "2026-12-08T16:43:27.673Z",
+    "content": "--!strict\n-- CBBOSS AI Starter Example: Secure Roblox DataStore Manager\nlocal Players = game:GetService(\"Players\")\nlocal DataStoreService = game:GetService(\"DataStoreService\")\n\nexport type PlayerProfile = {\n\tCoins: number,\n\tLevel: number,\n\tInventory: { string },\n}\n\nlocal DEFAULT_PROFILE: PlayerProfile = {\n\tCoins = 100,\n\tLevel = 1,\n\tInventory = {},\n}\n\nlocal profileStore = DataStoreService:GetDataStore(\"CBBOSS_Profiles_v1\")\nlocal cache: { [number]: PlayerProfile } = {}\n\nlocal function cloneDefaults(): PlayerProfile\n\treturn {\n\t\tCoins = DEFAULT_PROFILE.Coins,\n\t\tLevel = DEFAULT_PROFILE.Level,\n\t\tInventory = table.clone(DEFAULT_PROFILE.Inventory),\n\t}\nend\n\nlocal function loadProfile(player: Player): PlayerProfile\n\tlocal key = \"player_\" .. tostring(player.UserId)\n\tlocal success, result = pcall(function()\n\t\treturn profileStore:GetAsync(key)\n\tend)\n\n\tif success and typeof(result) == \"table\" then\n\t\tlocal loaded: PlayerProfile = {\n\t\t\tCoins = typeof(result.Coins) == \"number\" and result.Coins or DEFAULT_PROFILE.Coins,\n\t\t\tLevel = typeof(result.Level) == \"number\" and result.Level or DEFAULT_PROFILE.Level,\n\t\t\tInventory = typeof(result.Inventory) == \"table\" and result.Inventory or {},\n\t\t}\n\t\tcache[player.UserId] = loaded\n\t\treturn loaded\n\tend\n\n\tlocal fresh = cloneDefaults()\n\tcache[player.UserId] = fresh\n\treturn fresh\nend\n\nlocal function saveProfile(player: Player): boolean\n\tlocal data = cache[player.UserId]\n\tif not data then\n\t\treturn false\n\tend\n\n\tlocal key = \"player_\" .. tostring(player.UserId)\n\tlocal success, err = pcall(function()\n\t\tprofileStore:UpdateAsync(key, function()\n\t\t\treturn data\n\t\tend)\n\tend)\n\n\tif not success then\n\t\twarn(\"[DataStoreManager] Failed to save profile for\", player.UserId, err)\n\tend\n\treturn success\nend\n\nPlayers.PlayerAdded:Connect(loadProfile)\nPlayers.PlayerRemoving:Connect(function(player: Player)\n\tsaveProfile(player)\n\tcache[player.UserId] = nil\nend)\n\ngame:BindToClose(function()\n\tfor _, player in Players:GetPlayers() do\n\t\tsaveProfile(player)\n\tend\nend)\n"
+  },
+  {
+    "id": "ws-sandbox-demo",
+    "path": "scripts/bm25_sandbox.js",
+    "language": "javascript",
+    "updatedAt": "2026-12-08T16:43:27.673Z",
+    "content": "// Executable in the built-in browser JS sandbox (isolated Web Worker)\nfunction tokenize(text) {\n  return text\n    .replace(/([a-z])([A-Z])/g, '$1 $2')\n    .toLowerCase()\n    .split(/[^a-z0-9_]+/)\n    .filter((t) => t.length > 1);\n}\n\nconst docs = [\n  'Roblox RemoteEvent server validation with typeof checks',\n  'Luau strict mode type annotations and DataStore UpdateAsync',\n  'Python PyTorch LoRA fine-tuning pipeline with QLoRA 4-bit',\n];\n\nconst query = tokenize('Luau DataStore validation');\nconsole.log('Query tokens:', query);\n\nfor (const [index, doc] of docs.entries()) {\n  const tokens = tokenize(doc);\n  const hits = query.filter((q) => tokens.includes(q));\n  console.log(`Doc #${index + 1}: ${hits.length} match(es) -> [${hits.join(', ')}]`);\n}\n"
+  }
+]
