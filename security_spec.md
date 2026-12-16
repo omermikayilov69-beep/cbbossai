@@ -21,3 +21,6 @@
 10. **Non-Admin System Config Tampering**: Regular user or promoted admin updates `/systemConfig/global` -> Denied (`allow update: if isSuperAdmin()`).
 11. **Admin Promoting Self or Modifying Super Admin**: Promoted admin attempts to update `/users/<superAdminUid>` or set `role: "super_admin"` -> Denied by `existing().role == 'user'` & `incoming().role == existing().role`.
 12. **Usage Log Tampering**: User tries to `update` or `delete` `/usageLogs/{logId}` or spoof another `userId` -> Denied (`update, delete: if false`; `incoming().userId == request.auth.uid`).
+13. **Cross-User Memory Access**: User B attempts `get`, `list`, `create`, `update`, or `delete` on `/users/userA/memories/{memoryId}` or `/userSettings/userA` -> Denied (`isOwner(userId)` + `ownerId == request.auth.uid`).
+14. **Memory Content Size / Secret Poisoning**: User submits oversized (`> 500` chars) memory or shadow field -> Denied by `isValidMemory()` (`content.size() <= 500`, `hasOnly(...)`).
+

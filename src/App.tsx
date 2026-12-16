@@ -8,6 +8,7 @@ import { onAuthStateChanged } from 'firebase/auth';
 import {
   Ban,
   BookOpen,
+  Brain,
   Code2,
   Cpu,
   Gamepad2,
@@ -39,9 +40,11 @@ import { RobloxView } from './components/RobloxView';
 import { TrainingView } from './components/TrainingView';
 import { LoginView } from './components/LoginView';
 import { AdminDashboardView } from './components/AdminDashboardView';
+import { SmartMemoryView } from './components/SmartMemoryView';
 
 type NavTab =
   | 'chat'
+  | 'memory'
   | 'workspace'
   | 'knowledge'
   | 'roblox'
@@ -58,6 +61,7 @@ const BASE_NAV_ITEMS: Array<{
   requiresSuperAdmin?: boolean;
 }> = [
   { id: 'chat', label: 'Chat & Memory', breadcrumb: 'Console / Chat & Memory', icon: MessageSquare },
+  { id: 'memory', label: 'Smart Memory', breadcrumb: 'Console / Settings / Smart Memory', icon: Brain },
   { id: 'workspace', label: 'Code Workspace', breadcrumb: 'Console / Code Workspace', icon: Code2 },
   { id: 'knowledge', label: 'Knowledge Base', breadcrumb: 'Console / Knowledge Base', icon: BookOpen },
   { id: 'roblox', label: 'Roblox Specialist', breadcrumb: 'Console / Roblox Specialist', icon: Gamepad2 },
@@ -383,13 +387,15 @@ export default function App() {
                 const count =
                   item.id === 'chat'
                     ? status?.counts.conversations
-                    : item.id === 'workspace'
-                      ? status?.counts.workspaceFiles
-                      : item.id === 'knowledge'
-                        ? status?.counts.knowledgeDocs
-                        : item.id === 'training'
-                          ? status?.counts.trainingSamples
-                          : undefined;
+                    : item.id === 'memory'
+                      ? status?.counts.memories
+                      : item.id === 'workspace'
+                        ? status?.counts.workspaceFiles
+                        : item.id === 'knowledge'
+                          ? status?.counts.knowledgeDocs
+                          : item.id === 'training'
+                            ? status?.counts.trainingSamples
+                            : undefined;
 
                 return (
                   <button
@@ -505,6 +511,8 @@ export default function App() {
                   engineConfig={engineConfig}
                   engineHealth={engineHealth}
                   canManageEngine={isSuperAdmin}
+                  memoryEnabled={status?.memoryEnabled ?? true}
+                  onOpenSmartMemory={() => setActiveTab('memory')}
                   onOpenEngineSetup={() => {
                     if (isSuperAdmin) setActiveTab('engine');
                   }}
@@ -517,6 +525,9 @@ export default function App() {
                       .catch(() => {})
                   }
                 />
+              )}
+              {activeTab === 'memory' && (
+                <SmartMemoryView onDataChanged={() => void refreshStatus()} />
               )}
               {activeTab === 'workspace' && (
                 <WorkspaceView

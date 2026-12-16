@@ -48,11 +48,13 @@ import type {
   EngineConfigStored,
   KnowledgeDocument,
   KnowledgeDomain,
+  MemoryCategory,
   MessageAttachment,
   MessageCodeVerification,
   SecuritySettings,
   SystemConfigPublic,
   TrainingSample,
+  UserMemory,
   WorkspaceFile,
 } from '../src/shared/types.ts';
 import {
@@ -70,21 +72,37 @@ import {
 import { checkUserRateLimit } from './auth/rateLimit.ts';
 import {
   appendConversationMessageInFirestore,
+  clearAllUserMemoriesInFirestore,
   createUserConversationInFirestore,
+  createUserMemoryInFirestore,
   deleteConversationMessagesFromFirestore,
   deleteUserConversationFromFirestore,
+  deleteUserMemoryInFirestore,
   getSystemConfigFromFirestore,
   getUserConversationFromFirestore,
+  getUserMemorySettingsFromFirestore,
   getUserProfileDoc,
   listAllUsersFromFirestore,
   listRecentUsageLogsFromFirestore,
   listUserConversationsFromFirestore,
+  listUserMemoriesFromFirestore,
   recordAiUsageInFirestore,
   saveSystemConfigToFirestore,
+  saveUserMemorySettingsInFirestore,
   syncUserProfileOnLogin,
   updateUserAccessInFirestore,
   updateUserConversationInFirestore,
+  updateUserMemoryInFirestore,
 } from './storage/firestoreRest.ts';
+import {
+  containsSensitiveMemoryData,
+  extractCandidateMemories,
+  extractMemoryKeywords,
+  formatMemoryContextBlock,
+  normalizeMemoryText,
+  retrieveRelevantMemories,
+  tokenizeText,
+} from './memory/smartMemory.ts';
 
 dotenv.config();
 
@@ -131,6 +149,15 @@ const DOMAIN_ENUM = z.enum([
 ]);
 
 const MODE_ENUM = z.enum(['general', 'coding', 'roblox']);
+
+const MEMORY_CATEGORY_ENUM = z.enum([
+  'preference',
+  'project',
+  'language',
+  'goal',
+  'fact',
+  'other',
+]);
 
 const ADAPTER_ENUM = z.enum([
   'unconfigured',
@@ -450,13 +477,19 @@ export function createApiApp(): express.Express {
   // ---------------------------------------------------------------------------
   app.get('/api/status', authenticate, requireVerifiedToken, async (req, res) => {
     const idToken = req.authUser!.idToken!;
+    const uid = req.authUser!.uid;
     const { engine, security, updatedBy } = await resolveSystemConfig(idToken);
     const docs = storage.getKnowledgeDocs();
     const files = storage.getWorkspaceFiles();
     const samples = storage.getTrainingSamples();
-    const conversations = await listUserConversationsFromFirestore(idToken, req.authUser!.uid).catch(
-      () => []
-    );
+    const [conversations, memories, memorySettings] = await Promise.all([
+      listUserConversationsFromFirestore(idToken, uid).catch(() => []),
+      listUserMemoriesFromFirestore(idToken, uid).catch(() => []),
+      getUserMemorySettingsFromFirestore(idToken, uid).catch(() => ({
+        memoryEnabled: true,
+        updatedAt: '',
+      })),
+    ]);
 
     res.json({
       brand: 'CBBOSS AI',
@@ -464,8 +497,10 @@ export function createApiApp(): express.Express {
       externalHostedApis: false,
       engine: toSystemConfigPublic(engine, security, updatedBy),
       user: req.authUser!.profile,
+      memoryEnabled: memorySettings.memoryEnabled,
       counts: {
         conversations: conversations.length,
+        memories: memories.length,
         knowledgeDocs: docs.length,
         knowledgeChunks: docs.reduce((s, d) => s + d.chunkCount, 0),
         workspaceFiles: files.length,
@@ -784,6 +819,216 @@ export function createApiApp(): express.Express {
   });
 
   // ---------------------------------------------------------------------------
+  // Private Per-User Smart Memory Routes (Firestore Scoped by Authenticated UID)
+  // ---------------------------------------------------------------------------
+  app.get('/api/memories', authenticate, requireVerifiedToken, async (req, res) => {
+    const idToken = req.authUser!.idToken!;
+    const uid = req.authUser!.uid;
+    try {
+      const [settings, memories] = await Promise.all([
+        getUserMemorySettingsFromFirestore(idToken, uid),
+        listUserMemoriesFromFirestore(idToken, uid),
+      ]);
+      res.json({
+        memoryEnabled: settings.memoryEnabled,
+        updatedAt: settings.updatedAt,
+        memories,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load Smart Memory.',
+      });
+    }
+  });
+
+  app.patch('/api/memories/settings', authenticate, requireVerifiedToken, async (req, res) => {
+    const parsed = z.object({ memoryEnabled: z.boolean() }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'memoryEnabled boolean is required.' });
+      return;
+    }
+
+    try {
+      const saved = await saveUserMemorySettingsInFirestore(
+        req.authUser!.idToken!,
+        req.authUser!.uid,
+        parsed.data.memoryEnabled
+      );
+      res.json(saved);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to update Smart Memory settings.',
+      });
+    }
+  });
+
+  app.post('/api/memories', authenticate, requireVerifiedToken, async (req, res) => {
+    const parsed = z
+      .object({
+        content: z.string().min(2).max(500),
+        category: MEMORY_CATEGORY_ENUM.optional(),
+      })
+      .safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Memory content must be 2 to 500 characters.',
+      });
+      return;
+    }
+
+    const normalized = normalizeMemoryText(parsed.data.content);
+    if (normalized.length < 2) {
+      res.status(400).json({ error: 'Memory content cannot be empty.' });
+      return;
+    }
+
+    const sensitivity = containsSensitiveMemoryData(normalized);
+    if (sensitivity.sensitive) {
+      res.status(400).json({
+        error:
+          'Sensitive credentials, API keys, tokens, or private payment/ID numbers cannot be saved to Smart Memory.',
+      });
+      return;
+    }
+
+    const idToken = req.authUser!.idToken!;
+    const uid = req.authUser!.uid;
+
+    try {
+      const existing = await listUserMemoriesFromFirestore(idToken, uid);
+      const nextTokens = tokenizeText(normalized);
+      const hasDuplicate = existing.some((item) => {
+        if (item.content.toLowerCase() === normalized.toLowerCase()) return true;
+        if (nextTokens.length === 0) return false;
+        const itemTokens = tokenizeText(item.content);
+        if (itemTokens.length === 0) return false;
+        const setA = new Set(nextTokens);
+        const setB = new Set(itemTokens);
+        let overlap = 0;
+        for (const t of setA) {
+          if (setB.has(t)) overlap++;
+        }
+        const union = setA.size + setB.size - overlap;
+        return union > 0 && overlap / union >= 0.85;
+      });
+
+      if (hasDuplicate) {
+        res.status(409).json({ error: 'A matching memory already exists in your Smart Memory.' });
+        return;
+      }
+
+      const category: MemoryCategory = parsed.data.category ?? 'fact';
+      const memory = await createUserMemoryInFirestore(idToken, uid, {
+        content: normalized,
+        category,
+        source: 'manual',
+        keywords: extractMemoryKeywords(normalized),
+      });
+      res.status(201).json({ memory });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to save memory.',
+      });
+    }
+  });
+
+  app.patch('/api/memories/:id', authenticate, requireVerifiedToken, async (req, res) => {
+    const parsed = z
+      .object({
+        content: z.string().min(2).max(500).optional(),
+        category: MEMORY_CATEGORY_ENUM.optional(),
+      })
+      .safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid memory update payload.',
+      });
+      return;
+    }
+
+    if (parsed.data.content === undefined && parsed.data.category === undefined) {
+      res.status(400).json({ error: 'Provide content or category to update.' });
+      return;
+    }
+
+    let normalized: string | undefined;
+    if (parsed.data.content !== undefined) {
+      normalized = normalizeMemoryText(parsed.data.content);
+      if (normalized.length < 2) {
+        res.status(400).json({ error: 'Memory content cannot be empty.' });
+        return;
+      }
+      const sensitivity = containsSensitiveMemoryData(normalized);
+      if (sensitivity.sensitive) {
+        res.status(400).json({
+          error:
+            'Sensitive credentials, API keys, tokens, or private payment/ID numbers cannot be saved to Smart Memory.',
+        });
+        return;
+      }
+    }
+
+    try {
+      const updated = await updateUserMemoryInFirestore(
+        req.authUser!.idToken!,
+        req.authUser!.uid,
+        req.params.id,
+        {
+          ...(normalized !== undefined
+            ? { content: normalized, keywords: extractMemoryKeywords(normalized) }
+            : {}),
+          ...(parsed.data.category ? { category: parsed.data.category } : {}),
+          source: 'manual',
+        }
+      );
+      if (!updated) {
+        res.status(404).json({ error: 'Memory not found.' });
+        return;
+      }
+      res.json({ memory: updated });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to update memory.',
+      });
+    }
+  });
+
+  app.delete('/api/memories/:id', authenticate, requireVerifiedToken, async (req, res) => {
+    try {
+      const deleted = await deleteUserMemoryInFirestore(
+        req.authUser!.idToken!,
+        req.authUser!.uid,
+        req.params.id
+      );
+      if (!deleted) {
+        res.status(404).json({ error: 'Memory not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to delete memory.',
+      });
+    }
+  });
+
+  app.delete('/api/memories', authenticate, requireVerifiedToken, async (req, res) => {
+    try {
+      const deleted = await clearAllUserMemoriesInFirestore(
+        req.authUser!.idToken!,
+        req.authUser!.uid
+      );
+      res.json({ ok: true, deleted });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to clear Smart Memory.',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
   // Streaming Chat Proxy to Local Open-Source Model Server (Zero Fake AI!)
   // ---------------------------------------------------------------------------
   const attachmentSchema = z.object({
@@ -849,7 +1094,14 @@ export function createApiApp(): express.Express {
       }
     }
 
-    const conv = await getUserConversationFromFirestore(idToken, uid, conversationId);
+    const [conv, memorySettings, allUserMemories] = await Promise.all([
+      getUserConversationFromFirestore(idToken, uid, conversationId),
+      getUserMemorySettingsFromFirestore(idToken, uid).catch(() => ({
+        memoryEnabled: true,
+        updatedAt: '',
+      })),
+      listUserMemoriesFromFirestore(idToken, uid).catch(() => [] as UserMemory[]),
+    ]);
     if (!conv) {
       res.status(404).json({ error: 'Conversation not found.' });
       return;
@@ -932,10 +1184,32 @@ export function createApiApp(): express.Express {
 
     sendEvent('retrieval', { chunks: retrievedChunks });
 
+    // Retrieve only relevant Smart Memory entries for this user
+    const recalledMemories =
+      memorySettings.memoryEnabled && allUserMemories.length > 0
+        ? retrieveRelevantMemories(allUserMemories, effectivePrompt, {
+            mode: activeMode,
+            topK: 5,
+          })
+        : [];
+
+    sendEvent('memory', {
+      memoryEnabled: memorySettings.memoryEnabled,
+      recalled: recalledMemories.map((m) => ({
+        id: m.id,
+        category: m.category,
+        content: m.content,
+      })),
+    });
+
     // Assemble system + memory + attachment + RAG prompt
     const systemParts: string[] = [
       buildModeSystemInstruction(config.systemPrompt, activeMode),
     ];
+    const memoryBlock = formatMemoryContextBlock(recalledMemories);
+    if (memoryBlock) {
+      systemParts.push(memoryBlock);
+    }
     if (retrievedChunks.length > 0) {
       systemParts.push(formatRagContextBlock(retrievedChunks));
     }
@@ -1181,7 +1455,12 @@ export function createApiApp(): express.Express {
       };
       conv.messages.push(assistantMsg);
 
-      await Promise.allSettled([
+      const memoryCandidates =
+        !regenerate && memorySettings.memoryEnabled
+          ? extractCandidateMemories(effectivePrompt, accumulated, allUserMemories)
+          : [];
+
+      const [, , ...memoryWriteResults] = await Promise.allSettled([
         appendConversationMessageInFirestore(idToken, uid, conversationId, assistantMsg, {
           messageCount: conv.messages.length,
         }),
@@ -1194,11 +1473,27 @@ export function createApiApp(): express.Express {
           success: true,
           latencyMs: Date.now() - requestStarted,
         }),
+        ...memoryCandidates.map((cand) =>
+          createUserMemoryInFirestore(idToken, uid, {
+            content: cand.content,
+            category: cand.category,
+            source: 'auto',
+            keywords: cand.keywords,
+          })
+        ),
       ]);
+
+      const savedMemories: UserMemory[] = [];
+      for (const item of memoryWriteResults) {
+        if (item.status === 'fulfilled' && item.value) {
+          savedMemories.push(item.value);
+        }
+      }
 
       sendEvent('done', {
         message: assistantMsg,
         conversation: conv,
+        savedMemories,
       });
       res.end();
     } catch (err) {

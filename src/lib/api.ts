@@ -14,6 +14,7 @@ import type {
   KnowledgeDocument,
   KnowledgeDomain,
   LuauAuditResult,
+  MemoryCategory,
   MessageAttachment,
   MessageCodeVerification,
   ProjectScaffold,
@@ -22,6 +23,7 @@ import type {
   SystemConfigPublic,
   TrainingConfig,
   TrainingSample,
+  UserMemory,
   WorkspaceFile,
 } from '../shared/types';
 import { getFreshIdToken } from './firebase';
@@ -77,8 +79,10 @@ export interface SystemStatus {
   externalHostedApis: boolean;
   engine: SystemConfigPublic;
   user?: AuthUserProfile;
+  memoryEnabled?: boolean;
   counts: {
     conversations: number;
+    memories?: number;
     knowledgeDocs: number;
     knowledgeChunks: number;
     workspaceFiles: number;
@@ -212,6 +216,35 @@ export const api = {
       method: 'DELETE',
     }),
 
+  // Smart Memory (Firestore Per-User)
+  getMemories: () =>
+    requestJson<{ memoryEnabled: boolean; updatedAt: string; memories: UserMemory[] }>(
+      '/api/memories'
+    ),
+  setMemoryEnabled: (memoryEnabled: boolean) =>
+    requestJson<{ memoryEnabled: boolean; updatedAt: string }>('/api/memories/settings', {
+      method: 'PATCH',
+      body: JSON.stringify({ memoryEnabled }),
+    }),
+  addMemory: (payload: { content: string; category?: MemoryCategory }) =>
+    requestJson<{ memory: UserMemory }>('/api/memories', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateMemory: (id: string, payload: { content?: string; category?: MemoryCategory }) =>
+    requestJson<{ memory: UserMemory }>(`/api/memories/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteMemory: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/memories/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  clearAllMemories: () =>
+    requestJson<{ ok: boolean; deleted: number }>('/api/memories', {
+      method: 'DELETE',
+    }),
+
   // Streaming chat
   streamChat: async (
     payload: {
@@ -224,12 +257,20 @@ export const api = {
     },
     handlers: {
       signal?: AbortSignal;
+      onMemory?: (info: {
+        memoryEnabled: boolean;
+        recalled: Array<{ id: string; category: MemoryCategory; content: string }>;
+      }) => void;
       onRetrieval?: (chunks: RetrievedChunk[]) => void;
       onToken?: (token: string) => void;
       onRepairStart?: (info: { errorCount: number; message: string }) => void;
       onVerification?: (verification: MessageCodeVerification) => void;
       onNotice?: (message: ChatMessage) => void;
-      onDone?: (data: { message?: ChatMessage; conversation: Conversation }) => void;
+      onDone?: (data: {
+        message?: ChatMessage;
+        conversation: Conversation;
+        savedMemories?: UserMemory[];
+      }) => void;
     }
   ) => {
     const headers = await buildAuthHeaders();
@@ -274,7 +315,9 @@ export const api = {
       const raw = dataLines.join('\n');
       try {
         const parsed = JSON.parse(raw);
-        if (currentEvent === 'retrieval') {
+        if (currentEvent === 'memory') {
+          handlers.onMemory?.(parsed);
+        } else if (currentEvent === 'retrieval') {
           handlers.onRetrieval?.(parsed.chunks ?? []);
         } else if (currentEvent === 'token') {
           handlers.onToken?.(parsed.token ?? '');

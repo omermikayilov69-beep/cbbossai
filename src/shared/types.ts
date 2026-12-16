@@ -371,3 +371,21 @@ export interface AdminOverviewResponse {
   engineHealth: EngineHealthResult;
 }
 
+export type MemoryCategory = 'preference' | 'project' | 'language' | 'goal' | 'fact' | 'other';
+export type MemorySource = 'auto' | 'manual';
+
+export interface UserMemory {
+  id: string;
+  ownerId: string;
+  content: string;
+  category: MemoryCategory;
+  source: MemorySource;
+  keywords: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UserMemorySettings {
+  memoryEnabled: boolean;
+  updatedAt: string;
+}

@@ -8,7 +8,11 @@ import type {
   Conversation,
   ConversationSummary,
   EngineConfigStored,
+  MemoryCategory,
+  MemorySource,
   SecuritySettings,
+  UserMemory,
+  UserMemorySettings,
   UserRole,
 } from '../../src/shared/types.ts';
 import {
@@ -693,3 +697,246 @@ export async function deleteUserConversationFromFirestore(
   await commitWrites(idToken, writes);
   return true;
 }
+
+// -----------------------------------------------------------------------------
+// Private Per-User Smart Memory Persistence in Firestore
+// -----------------------------------------------------------------------------
+function mapMemoryDoc(doc: FirestoreDocument): UserMemory {
+  const f = decodeFields(doc);
+  const rawKeywords = String(f.keywords || '').trim();
+  return {
+    id: String(f.id || doc.name.split('/').pop() || ''),
+    ownerId: String(f.ownerId || ''),
+    content: String(f.content || ''),
+    category: (String(f.category || 'fact') as MemoryCategory),
+    source: (String(f.source || 'manual') as MemorySource),
+    keywords: rawKeywords ? rawKeywords.split(',').map((k) => k.trim()).filter(Boolean) : [],
+    createdAt: String(f.createdAt || doc.createTime || new Date().toISOString()),
+    updatedAt: String(f.updatedAt || doc.updateTime || new Date().toISOString()),
+  };
+}
+
+export async function getUserMemorySettingsFromFirestore(
+  idToken: string,
+  ownerId: string
+): Promise<UserMemorySettings> {
+  const res = await fsFetch<FirestoreDocument>(
+    `${firestoreApiBase()}/userSettings/${encodeURIComponent(ownerId)}`,
+    idToken
+  );
+  if (res.status === 404 || !res.data) {
+    return { memoryEnabled: true, updatedAt: '' };
+  }
+  if (res.errorText) throw new Error(res.errorText);
+  const f = decodeFields(res.data);
+  return {
+    memoryEnabled: typeof f.memoryEnabled === 'boolean' ? f.memoryEnabled : true,
+    updatedAt: String(f.updatedAt || res.data.updateTime || ''),
+  };
+}
+
+export async function saveUserMemorySettingsInFirestore(
+  idToken: string,
+  ownerId: string,
+  memoryEnabled: boolean
+): Promise<UserMemorySettings> {
+  const existing = await fsFetch<FirestoreDocument>(
+    `${firestoreApiBase()}/userSettings/${encodeURIComponent(ownerId)}`,
+    idToken
+  );
+
+  if (existing.status === 404 || !existing.data) {
+    await commitWrites(idToken, [
+      {
+        update: {
+          name: docName(`userSettings/${ownerId}`),
+          fields: encodeFields({
+            ownerId,
+            memoryEnabled,
+          }),
+        },
+        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+        currentDocument: { exists: false },
+      },
+    ]);
+  } else {
+    await commitWrites(idToken, [
+      {
+        update: {
+          name: docName(`userSettings/${ownerId}`),
+          fields: encodeFields({
+            memoryEnabled,
+          }),
+        },
+        updateMask: { fieldPaths: ['memoryEnabled'] },
+        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+        currentDocument: { exists: true },
+      },
+    ]);
+  }
+  return getUserMemorySettingsFromFirestore(idToken, ownerId);
+}
+
+export async function listUserMemoriesFromFirestore(
+  idToken: string,
+  ownerId: string
+): Promise<UserMemory[]> {
+  const url = `${firestoreApiBase()}/users/${encodeURIComponent(ownerId)}:runQuery`;
+  const res = await fsFetch<Array<{ document?: FirestoreDocument }>>(url, idToken, {
+    method: 'POST',
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId: 'memories' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'ownerId' },
+            op: 'EQUAL',
+            value: { stringValue: ownerId },
+          },
+        },
+        limit: 150,
+      },
+    }),
+  });
+  if (res.errorText) throw new Error(res.errorText);
+  return (res.data || [])
+    .filter((r): r is { document: FirestoreDocument } => Boolean(r.document))
+    .map((r) => mapMemoryDoc(r.document))
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+export async function getUserMemoryByIdFromFirestore(
+  idToken: string,
+  ownerId: string,
+  memoryId: string
+): Promise<UserMemory | null> {
+  const res = await fsFetch<FirestoreDocument>(
+    `${firestoreApiBase()}/users/${encodeURIComponent(ownerId)}/memories/${encodeURIComponent(memoryId)}`,
+    idToken
+  );
+  if (res.status === 404 || !res.data) return null;
+  if (res.errorText) throw new Error(res.errorText);
+  const mem = mapMemoryDoc(res.data);
+  return mem.ownerId === ownerId ? mem : null;
+}
+
+export async function createUserMemoryInFirestore(
+  idToken: string,
+  ownerId: string,
+  params: {
+    content: string;
+    category: MemoryCategory;
+    source: MemorySource;
+    keywords: string[];
+  }
+): Promise<UserMemory> {
+  const memoryId = `mem_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  const keywordsStr = params.keywords.join(',').slice(0, 300);
+  await commitWrites(idToken, [
+    {
+      update: {
+        name: docName(`users/${ownerId}/memories/${memoryId}`),
+        fields: encodeFields({
+          id: memoryId,
+          ownerId,
+          content: params.content.slice(0, 500),
+          category: params.category,
+          source: params.source,
+          keywords: keywordsStr,
+        }),
+      },
+      updateTransforms: [
+        { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+        { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+      ],
+      currentDocument: { exists: false },
+    },
+  ]);
+
+  const created = await getUserMemoryByIdFromFirestore(idToken, ownerId, memoryId);
+  if (!created) throw new Error('Failed to load saved memory.');
+  return created;
+}
+
+export async function updateUserMemoryInFirestore(
+  idToken: string,
+  ownerId: string,
+  memoryId: string,
+  patch: {
+    content?: string;
+    category?: MemoryCategory;
+    source?: MemorySource;
+    keywords?: string[];
+  }
+): Promise<UserMemory | null> {
+  const existing = await getUserMemoryByIdFromFirestore(idToken, ownerId, memoryId);
+  if (!existing) return null;
+
+  const fieldPaths: string[] = [];
+  const rawFields: Record<string, string> = {};
+  if (patch.content !== undefined) {
+    rawFields.content = patch.content.slice(0, 500);
+    fieldPaths.push('content');
+  }
+  if (patch.category !== undefined) {
+    rawFields.category = patch.category;
+    fieldPaths.push('category');
+  }
+  if (patch.source !== undefined) {
+    rawFields.source = patch.source;
+    fieldPaths.push('source');
+  }
+  if (patch.keywords !== undefined) {
+    rawFields.keywords = patch.keywords.join(',').slice(0, 300);
+    fieldPaths.push('keywords');
+  }
+  if (fieldPaths.length === 0) return existing;
+
+  await commitWrites(idToken, [
+    {
+      update: {
+        name: docName(`users/${ownerId}/memories/${memoryId}`),
+        fields: encodeFields(rawFields),
+      },
+      updateMask: { fieldPaths },
+      updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+      currentDocument: { exists: true },
+    },
+  ]);
+
+  return getUserMemoryByIdFromFirestore(idToken, ownerId, memoryId);
+}
+
+export async function deleteUserMemoryInFirestore(
+  idToken: string,
+  ownerId: string,
+  memoryId: string
+): Promise<boolean> {
+  const existing = await getUserMemoryByIdFromFirestore(idToken, ownerId, memoryId);
+  if (!existing) return false;
+  await commitWrites(idToken, [
+    {
+      delete: docName(`users/${ownerId}/memories/${memoryId}`),
+    },
+  ]);
+  return true;
+}
+
+export async function clearAllUserMemoriesInFirestore(
+  idToken: string,
+  ownerId: string
+): Promise<number> {
+  const list = await listUserMemoriesFromFirestore(idToken, ownerId);
+  if (list.length === 0) return 0;
+  for (let i = 0; i < list.length; i += 400) {
+    const chunk = list.slice(i, i + 400);
+    await commitWrites(
+      idToken,
+      chunk.map((m) => ({
+        delete: docName(`users/${ownerId}/memories/${m.id}`),
+      }))
+    );
+  }
+  return list.length;
+}
+

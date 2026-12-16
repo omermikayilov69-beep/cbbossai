@@ -2,7 +2,7 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Global default-deny safety net
+    // Pillar 0: Global default-deny safety net
     match /{document=**} {
       allow read, write: if false;
     }
@@ -304,6 +304,57 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidMemory(data, memoryId, userId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'content',
+          'category',
+          'source',
+          'keywords',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'content',
+          'category',
+          'source',
+          'keywords',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id is string
+        && data.id == memoryId
+        && data.id.size() >= 1
+        && data.id.size() <= 128
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.content is string
+        && data.content.size() >= 2
+        && data.content.size() <= 500
+        && data.category in ['preference', 'project', 'language', 'goal', 'fact', 'other']
+        && data.source in ['auto', 'manual']
+        && data.keywords is string
+        && data.keywords.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserSettings(data, userId) {
+      return data.keys().hasAll(['ownerId', 'memoryEnabled', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'memoryEnabled', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.memoryEnabled is bool
+        && data.updatedAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Collection Rules
     // -------------------------------------------------------------------------
@@ -366,6 +417,69 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['banned', 'updatedAt'])
           )
         );
+      allow delete: if false;
+
+      match /memories/{memoryId} {
+        allow get: if isValidId(userId)
+          && isValidId(memoryId)
+          && isVerified()
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+        allow list: if isVerified()
+          && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(memoryId)
+          && isVerified()
+          && isOwner(userId)
+          && isNotBanned()
+          && isValidMemory(incoming(), memoryId, userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isValidId(userId)
+          && isValidId(memoryId)
+          && isVerified()
+          && isOwner(userId)
+          && isNotBanned()
+          && isValidMemory(incoming(), memoryId, userId)
+          && existing().ownerId == request.auth.uid
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'content',
+            'category',
+            'source',
+            'keywords',
+            'updatedAt'
+          ]);
+        allow delete: if isValidId(userId)
+          && isValidId(memoryId)
+          && isVerified()
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+      }
+    }
+
+    match /userSettings/{userId} {
+      allow get: if isValidId(userId) && isVerified() && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isVerified()
+        && isOwner(userId)
+        && isNotBanned()
+        && isValidUserSettings(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerified()
+        && isOwner(userId)
+        && isNotBanned()
+        && isValidUserSettings(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['memoryEnabled', 'updatedAt']);
       allow delete: if false;
     }
 

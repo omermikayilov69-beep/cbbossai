@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   ArrowUp,
   BookOpen,
+  Brain,
   ChevronDown,
   ChevronRight,
   Download,
@@ -26,6 +27,7 @@ import type {
   ConversationSummary,
   EngineConfigPublic,
   EngineHealthResult,
+  MemoryCategory,
   MessageAttachment,
   RetrievedChunk,
 } from '../shared/types';
@@ -36,6 +38,8 @@ interface ChatViewProps {
   engineConfig: EngineConfigPublic | null;
   engineHealth: EngineHealthResult | null;
   canManageEngine?: boolean;
+  memoryEnabled?: boolean;
+  onOpenSmartMemory?: () => void;
   onOpenEngineSetup: () => void;
   onSendCodeToWorkspace: (code: string, language: string) => void;
   onDataChanged: () => void;
@@ -69,6 +73,8 @@ export function ChatView({
   engineConfig,
   engineHealth,
   canManageEngine = false,
+  memoryEnabled = true,
+  onOpenSmartMemory,
   onOpenEngineSetup,
   onSendCodeToWorkspace,
   onDataChanged,
@@ -84,6 +90,10 @@ export function ChatView({
   const [streaming, setStreaming] = useState(false);
   const [streamingText, setStreamingText] = useState('');
   const [streamingChunks, setStreamingChunks] = useState<RetrievedChunk[]>([]);
+  const [streamingMemories, setStreamingMemories] = useState<
+    Array<{ id: string; category: MemoryCategory; content: string }>
+  >([]);
+  const [memoryBanner, setMemoryBanner] = useState<string | null>(null);
   const [repairNotice, setRepairNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [expandedPromptIds, setExpandedPromptIds] = useState<Record<string, boolean>>({});
@@ -297,11 +307,14 @@ export function ChatView({
       setStreaming(true);
       setStreamingText('');
       setStreamingChunks([]);
+      setStreamingMemories([]);
+      setMemoryBanner(null);
       setRepairNotice(null);
 
       const controller = new AbortController();
       abortRef.current = controller;
 
+      let recalledCount = 0;
       let receivedDone = false;
       const streamResult = await api.streamChat(
         {
@@ -314,6 +327,11 @@ export function ChatView({
         },
         {
           signal: controller.signal,
+          onMemory: (info) => {
+            const list = info.recalled ?? [];
+            recalledCount = list.length;
+            setStreamingMemories(list);
+          },
           onRetrieval: (chunks) => setStreamingChunks(chunks),
           onRepairStart: (info) => {
             setRepairNotice(info.message);
@@ -328,12 +346,22 @@ export function ChatView({
             }
             onRefreshHealth?.();
           },
-          onDone: ({ conversation }) => {
+          onDone: ({ conversation, savedMemories }) => {
             receivedDone = true;
             setActiveConv(conversation);
             setStreamingText('');
             setStreamingChunks([]);
+            setStreamingMemories([]);
             setRepairNotice(null);
+            if (savedMemories && savedMemories.length > 0) {
+              setMemoryBanner(
+                `Saved ${savedMemories.length} new personal memor${savedMemories.length === 1 ? 'y' : 'ies'}: "${savedMemories[0].content}"`
+              );
+            } else if (recalledCount > 0) {
+              setMemoryBanner(
+                `Used ${recalledCount} relevant personal memor${recalledCount === 1 ? 'y' : 'ies'} for context`
+              );
+            }
           },
         }
       );
@@ -375,6 +403,7 @@ export function ChatView({
       setStreaming(false);
       setStreamingText('');
       setStreamingChunks([]);
+      setStreamingMemories([]);
       abortRef.current = null;
     }
   };
@@ -559,6 +588,22 @@ export function ChatView({
               <BookOpen className="h-3.5 w-3.5" />
               <span>RAG {ragEnabled ? 'On' : 'Off'}</span>
             </button>
+
+            {onOpenSmartMemory && (
+              <button
+                type="button"
+                onClick={onOpenSmartMemory}
+                className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors whitespace-nowrap shrink-0 ${
+                  memoryEnabled
+                    ? 'border-white/25 bg-white/[0.07] text-white hover:bg-white/[0.12]'
+                    : 'border-white/10 text-neutral-500 hover:text-neutral-300'
+                }`}
+                title="Manage personal Smart Memory in Settings"
+              >
+                <Brain className="h-3.5 w-3.5" />
+                <span>Memory {memoryEnabled ? 'On' : 'Paused'}</span>
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -955,7 +1000,7 @@ export function ChatView({
 
                 {streaming && (
                   <div className="space-y-2 rounded-lg border border-white/[0.08] bg-white/[0.02] p-4">
-                    <div className="flex items-center gap-2 text-xs text-neutral-400">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-400">
                       <Loader2 className="h-3.5 w-3.5 animate-spin text-white" />
                       <span className="font-medium text-white">CBBOSS AI</span>
                       <span aria-hidden="true">·</span>
@@ -968,6 +1013,15 @@ export function ChatView({
                               ? `Retrieved ${streamingChunks.length} passages, awaiting model response...`
                               : `Querying ${engineConfig?.modelName || 'configured engine'}...`}
                       </span>
+                      {streamingMemories.length > 0 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-neutral-300 tabular-nums">
+                            {streamingMemories.length} personal memor
+                            {streamingMemories.length === 1 ? 'y' : 'ies'} recalled
+                          </span>
+                        </>
+                      )}
                     </div>
                     {streamingText && (
                       <div className="cbboss-prose whitespace-pre-wrap pt-1">{streamingText}</div>
@@ -984,6 +1038,34 @@ export function ChatView({
         {/* Composer */}
         <div className="border-t border-white/[0.08] bg-black/50 px-4 py-3.5 sm:px-8">
           <div className="mx-auto max-w-3xl">
+            {memoryBanner && !streaming && (
+              <div className="mb-2.5 flex items-center justify-between gap-2 rounded-lg border border-white/15 bg-white/[0.03] px-3 py-1.5 text-xs text-neutral-300">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Brain className="h-3.5 w-3.5 shrink-0 text-white" />
+                  <span className="truncate">{memoryBanner}</span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {onOpenSmartMemory && (
+                    <button
+                      type="button"
+                      onClick={onOpenSmartMemory}
+                      className="text-white underline underline-offset-4 hover:text-neutral-300"
+                    >
+                      Manage
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setMemoryBanner(null)}
+                    className="text-neutral-400 hover:text-white"
+                    aria-label="Dismiss memory notice"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
             {errorMsg && (
               <div className="mb-2.5 flex items-center justify-between gap-2 rounded-lg border border-white/25 bg-white/[0.06] px-3 py-2 text-xs text-neutral-100">
                 <span>{errorMsg}</span>
