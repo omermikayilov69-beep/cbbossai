@@ -211,7 +211,10 @@ async function fetchWithTimeout(
 
 interface StreamAbortContext {
   signal: AbortSignal;
+  abort: () => void;
   wasTimedOut: () => boolean;
+  timeoutReason: () => 'connect' | 'first_token' | 'idle' | 'max_duration' | null;
+  markHeadersReceived: () => void;
   markActivity: (hasContent: boolean) => void;
   dispose: () => void;
 }
@@ -221,21 +224,31 @@ function createStreamAbortContext(
   externalSignal?: AbortSignal
 ): StreamAbortContext {
   const controller = new AbortController();
+  const boundedTimeoutMs = Math.min(Math.max(timeoutMs, 12000), 90000);
+  const connectTimeoutMs = Math.min(15000, boundedTimeoutMs);
+  const firstTokenTimeoutMs = Math.min(45000, boundedTimeoutMs);
+  const idleTimeoutMs = Math.max(15000, Math.min(boundedTimeoutMs, 25000));
+  const totalCapMs = Math.min(Math.max(boundedTimeoutMs, 25000), 95000);
+
   let timedOut = false;
+  let reason: 'connect' | 'first_token' | 'idle' | 'max_duration' | null = null;
   let receivedContent = false;
+  let connectTimer: ReturnType<typeof setTimeout> | null = null;
   let firstContentTimer: ReturnType<typeof setTimeout> | null = null;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
   let maxCapTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const triggerTimeout = () => {
+  const triggerTimeout = (why: 'connect' | 'first_token' | 'idle' | 'max_duration') => {
     if (!controller.signal.aborted) {
       timedOut = true;
+      reason = why;
       controller.abort();
     }
   };
 
-  firstContentTimer = setTimeout(triggerTimeout, timeoutMs);
-  maxCapTimer = setTimeout(triggerTimeout, Math.max(timeoutMs * 2, 150000));
+  connectTimer = setTimeout(() => triggerTimeout('connect'), connectTimeoutMs);
+  firstContentTimer = setTimeout(() => triggerTimeout('first_token'), firstTokenTimeoutMs);
+  maxCapTimer = setTimeout(() => triggerTimeout('max_duration'), totalCapMs);
 
   const onExternalAbort = () => {
     if (!controller.signal.aborted) {
@@ -251,12 +264,26 @@ function createStreamAbortContext(
     }
   }
 
-  const idleMs = Math.max(30000, Math.min(timeoutMs, 60000));
-
   return {
     signal: controller.signal,
+    abort: () => {
+      if (!controller.signal.aborted) {
+        controller.abort();
+      }
+    },
     wasTimedOut: () => timedOut,
+    timeoutReason: () => reason,
+    markHeadersReceived: () => {
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+    },
     markActivity: (hasContent: boolean) => {
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
       if (hasContent && !receivedContent) {
         receivedContent = true;
         if (firstContentTimer) {
@@ -264,12 +291,11 @@ function createStreamAbortContext(
           firstContentTimer = null;
         }
       }
-      if (receivedContent) {
-        if (idleTimer) clearTimeout(idleTimer);
-        idleTimer = setTimeout(triggerTimeout, idleMs);
-      }
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => triggerTimeout('idle'), idleTimeoutMs);
     },
     dispose: () => {
+      if (connectTimer) clearTimeout(connectTimer);
       if (firstContentTimer) clearTimeout(firstContentTimer);
       if (idleTimer) clearTimeout(idleTimer);
       if (maxCapTimer) clearTimeout(maxCapTimer);
@@ -409,9 +435,9 @@ class OllamaAdapter implements ModelAdapter {
       throw new Error('ENGINE_UNCONFIGURED');
     }
 
-    const res = await fetchWithTimeout(
-      `${check.normalized}/api/chat`,
-      {
+    const streamCtx = createStreamAbortContext(config.timeoutMs, options.signal);
+    try {
+      const res = await fetch(`${check.normalized}/api/chat`, {
         method: 'POST',
         headers: buildHeaders(config),
         body: JSON.stringify({
@@ -420,67 +446,75 @@ class OllamaAdapter implements ModelAdapter {
           stream: true,
           options: { num_ctx: config.maxContextTokens },
         }),
-      },
-      config.timeoutMs,
-      options.signal
-    );
+        signal: streamCtx.signal,
+      });
+      streamCtx.markHeadersReceived();
 
-    if (!res.ok || !res.body) {
-      const detail = await res.text().catch(() => '');
-      throw new Error(formatUpstreamHttpError(this.label, res.status, detail, 'CBBOSS_MODEL_API_KEY'));
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let fullText = '';
-
-    const processLine = (line: string) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      const parsed = JSON.parse(trimmed) as {
-        message?: { content?: string };
-        error?: string;
-      };
-      if (parsed.error) throw new Error(parsed.error);
-      const delta = parsed.message?.content;
-      if (delta) {
-        fullText += delta;
-        options.onToken(delta);
+      if (!res.ok || !res.body) {
+        const detail = await res.text().catch(() => '');
+        throw new Error(formatUpstreamHttpError(this.label, res.status, detail, 'CBBOSS_MODEL_API_KEY'));
       }
-    };
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let fullText = '';
 
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() ?? '';
+      const processLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        const parsed = JSON.parse(trimmed) as {
+          message?: { content?: string };
+          error?: string;
+        };
+        if (parsed.error) throw new Error(parsed.error);
+        const delta = parsed.message?.content;
+        if (delta) {
+          streamCtx.markActivity(true);
+          fullText += delta;
+          options.onToken(delta);
+        }
+      };
 
-      for (const line of lines) {
-        try {
-          processLine(line);
-        } catch (parseErr) {
-          if (parseErr instanceof Error && !parseErr.message.includes('JSON')) {
-            throw parseErr;
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() ?? '';
+
+          for (const line of lines) {
+            try {
+              processLine(line);
+            } catch (parseErr) {
+              if (parseErr instanceof Error && !parseErr.message.includes('JSON')) {
+                throw parseErr;
+              }
+            }
           }
         }
-      }
-    }
 
-    buffer += decoder.decode();
-    if (buffer.trim()) {
-      try {
-        processLine(buffer);
-      } catch (parseErr) {
-        if (parseErr instanceof Error && !parseErr.message.includes('JSON')) {
-          throw parseErr;
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          try {
+            processLine(buffer);
+          } catch (parseErr) {
+            if (parseErr instanceof Error && !parseErr.message.includes('JSON')) {
+              throw parseErr;
+            }
+          }
         }
+      } finally {
+        streamCtx.abort();
+        void reader.cancel().catch(() => {});
       }
-    }
 
-    return fullText;
+      return fullText;
+    } finally {
+      streamCtx.dispose();
+    }
   }
 }
 
@@ -808,7 +842,7 @@ class OpenAICompatAdapter implements ModelAdapter {
     messages: InferenceMessage[],
     stream: boolean,
     signal: AbortSignal
-  ): Promise<Response> {
+  ): Promise<{ res: Response; preReadErrorDetail?: string }> {
     const model = config.modelName.trim();
     const res = await fetch(`${base}/v1/chat/completions`, {
       method: 'POST',
@@ -818,43 +852,48 @@ class OpenAICompatAdapter implements ModelAdapter {
     });
 
     if (res.status === 400 && this.kind === 'openrouter_free') {
-      const detail = await res.clone().text().catch(() => '');
+      const detail = await res.text().catch(() => '');
       if (/reasoning|unknown|unrecognized|extra_forbidden|unsupported/i.test(detail)) {
-        return fetch(`${base}/v1/chat/completions`, {
+        const retryRes = await fetch(`${base}/v1/chat/completions`, {
           method: 'POST',
           headers: buildHeaders(config, this.extraHeaders),
           body: JSON.stringify(this.buildRequestBody(model, messages, stream, true)),
           signal,
         });
+        return { res: retryRes };
       }
+      return { res, preReadErrorDetail: detail };
     }
 
-    return res;
+    return { res };
   }
 
   private async fetchNonStreamingCompletion(
     base: string,
     config: EngineConfigStored,
-    options: StreamInferenceOptions
+    options: StreamInferenceOptions,
+    fallbackBudgetMs: number
   ): Promise<string> {
     const policy = validateFreeTierPolicy(this.kind, config.modelName);
     if (!policy.ok) {
       throw new Error(policy.error || 'Blocked non-free model request.');
     }
     const spec = getAdapterSecretSpec(this.kind);
-    const streamCtx = createStreamAbortContext(config.timeoutMs, options.signal);
+    const boundedMs = Math.min(Math.max(fallbackBudgetMs, 8000), 25000);
+    const streamCtx = createStreamAbortContext(boundedMs, options.signal);
 
     try {
-      const res = await this.postChatCompletions(
+      const { res, preReadErrorDetail } = await this.postChatCompletions(
         base,
         config,
         options.messages,
         false,
         streamCtx.signal
       );
+      streamCtx.markHeadersReceived();
 
       if (!res.ok) {
-        const detail = await res.text().catch(() => '');
+        const detail = preReadErrorDetail ?? (await res.text().catch(() => ''));
         throw new Error(
           formatUpstreamHttpError(
             this.label,
@@ -882,7 +921,7 @@ class OpenAICompatAdapter implements ModelAdapter {
     } catch (err) {
       if (streamCtx.wasTimedOut()) {
         throw new Error(
-          `${this.label} (${config.modelName.trim()}) timed out after ${Math.round(config.timeoutMs / 1000)}s. Try switching to "nvidia/nemotron-3.5-lightning:free" or "openrouter/free" in Engine & Models.`
+          `${this.label} (${config.modelName.trim()}) fallback request timed out after ${Math.round(boundedMs / 1000)}s. Try switching to "nvidia/nemotron-3.5-lightning:free" or "openrouter/free" in Engine & Models.`
         );
       }
       throw err;
@@ -904,33 +943,25 @@ class OpenAICompatAdapter implements ModelAdapter {
     }
 
     const base = check.normalized.replace(/\/v1$/, '');
+    const startedAt = Date.now();
+    const totalBudgetMs = Math.min(Math.max(config.timeoutMs, 15000), 95000);
     let streamFailure: Error | null = null;
-    const streamCtx = createStreamAbortContext(config.timeoutMs, options.signal);
+    let shouldAllowFallback = false;
+    const streamCtx = createStreamAbortContext(totalBudgetMs, options.signal);
 
     try {
-      const res = await this.postChatCompletions(
+      const { res, preReadErrorDetail } = await this.postChatCompletions(
         base,
         config,
         options.messages,
         true,
         streamCtx.signal
       );
+      streamCtx.markHeadersReceived();
 
       if (!res.ok) {
-        const detail = await res.text().catch(() => '');
-        if (res.status === 401 || res.status === 402 || res.status === 403) {
-          throw new Error(
-            formatUpstreamHttpError(
-              this.label,
-              res.status,
-              detail,
-              spec.envVarName,
-              config.modelName.trim(),
-              this.recommendedModels
-            )
-          );
-        }
-        streamFailure = new Error(
+        const detail = preReadErrorDetail ?? (await res.text().catch(() => ''));
+        const fatalError = new Error(
           formatUpstreamHttpError(
             this.label,
             res.status,
@@ -940,18 +971,26 @@ class OpenAICompatAdapter implements ModelAdapter {
             this.recommendedModels
           )
         );
+        // Never retry or fall back on client/auth/quota/rate-limit/missing-model HTTP errors
+        if (res.status >= 400 && res.status < 500) {
+          throw fatalError;
+        }
+        streamFailure = fatalError;
+        shouldAllowFallback = true;
       } else {
         const contentType = (res.headers.get('content-type') || '').toLowerCase();
         if (contentType.includes('application/json')) {
           const payload = await res.json().catch(() => null);
           const extracted = extractCompletionTextFromJson(payload);
           if (extracted.error) {
-            streamFailure = new Error(`${this.label} error: ${extracted.error}`);
-          } else if (extracted.text.trim()) {
+            throw new Error(`${this.label} error: ${extracted.error}`);
+          }
+          if (extracted.text.trim()) {
             streamCtx.markActivity(true);
             options.onToken(extracted.text);
             return extracted.text;
           }
+          shouldAllowFallback = true;
         } else if (res.body) {
           const reader = res.body.getReader();
           const decoder = new TextDecoder();
@@ -963,7 +1002,9 @@ class OpenAICompatAdapter implements ModelAdapter {
             if (!trimmed || trimmed.startsWith(':')) return;
             const raw = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed;
             if (!raw || raw === '[DONE]') return;
-            const parsed = JSON.parse(raw);
+            const parsed = JSON.parse(raw) as {
+              choices?: Array<{ delta?: { reasoning?: unknown; reasoning_content?: unknown } }>;
+            };
             const extracted = extractCompletionTextFromJson(parsed);
             if (extracted.error) {
               throw new Error(extracted.error);
@@ -973,45 +1014,54 @@ class OpenAICompatAdapter implements ModelAdapter {
               fullText += extracted.text;
               options.onToken(extracted.text);
             } else {
-              streamCtx.markActivity(false);
+              const delta = parsed.choices?.[0]?.delta;
+              if (delta && (delta.reasoning || delta.reasoning_content)) {
+                streamCtx.markActivity(false);
+              }
             }
           };
 
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
 
-            const lines = buffer.split(/\r?\n/);
-            buffer = lines.pop() ?? '';
+              const lines = buffer.split(/\r?\n/);
+              buffer = lines.pop() ?? '';
 
-            for (const line of lines) {
-              try {
-                handleSseLine(line);
-              } catch (parseErr) {
-                if (parseErr instanceof Error && !parseErr.message.includes('JSON')) {
-                  throw parseErr;
+              for (const line of lines) {
+                try {
+                  handleSseLine(line);
+                } catch (parseErr) {
+                  if (parseErr instanceof Error && !parseErr.message.includes('JSON')) {
+                    throw parseErr;
+                  }
                 }
               }
             }
-          }
 
-          buffer += decoder.decode();
-          if (buffer.trim()) {
-            for (const line of buffer.split(/\r?\n/)) {
-              try {
-                handleSseLine(line);
-              } catch (parseErr) {
-                if (parseErr instanceof Error && !parseErr.message.includes('JSON')) {
-                  throw parseErr;
+            buffer += decoder.decode();
+            if (buffer.trim()) {
+              for (const line of buffer.split(/\r?\n/)) {
+                try {
+                  handleSseLine(line);
+                } catch (parseErr) {
+                  if (parseErr instanceof Error && !parseErr.message.includes('JSON')) {
+                    throw parseErr;
+                  }
                 }
               }
             }
+          } finally {
+            streamCtx.abort();
+            void reader.cancel().catch(() => {});
           }
 
           if (fullText.trim().length > 0) {
             return fullText;
           }
+          shouldAllowFallback = Date.now() - startedAt < 25000;
         }
       }
     } catch (err) {
@@ -1019,15 +1069,25 @@ class OpenAICompatAdapter implements ModelAdapter {
         throw err;
       }
       if (streamCtx.wasTimedOut() || (err instanceof Error && err.name === 'AbortError')) {
+        const why = streamCtx.timeoutReason();
+        const reasonDetail =
+          why === 'connect'
+            ? 'upstream did not respond in 15s'
+            : why === 'first_token'
+              ? 'no response tokens arrived in time'
+              : why === 'idle'
+                ? 'stream stalled mid-response'
+                : `exceeded ${Math.round(totalBudgetMs / 1000)}s limit`;
         throw new Error(
-          `${this.label} (${config.modelName.trim()}) timed out after ${Math.round(config.timeoutMs / 1000)}s. Switch to "nvidia/nemotron-3.5-lightning:free" or "openrouter/free" in Engine & Models for faster free inference.`
+          `${this.label} (${config.modelName.trim()}) timed out (${reasonDetail}). Switch to "nvidia/nemotron-3.5-lightning:free" or "openrouter/free" in Engine & Models for faster free inference.`
         );
       }
       const msg = err instanceof Error ? err.message : String(err);
-      if (/rejected authentication|HTTP 401|HTTP 402|HTTP 403/.test(msg)) {
+      if (/rejected authentication|HTTP 400|HTTP 401|HTTP 402|HTTP 403|HTTP 404|HTTP 429/.test(msg)) {
         throw err;
       }
       streamFailure = err instanceof Error ? err : new Error(msg);
+      shouldAllowFallback = Date.now() - startedAt < 25000;
     } finally {
       streamCtx.dispose();
     }
@@ -1036,11 +1096,21 @@ class OpenAICompatAdapter implements ModelAdapter {
       throw new Error('Generation aborted.');
     }
 
-    // Automatic non-streaming fallback when streaming fails or yields no tokens
+    const remainingMs = totalBudgetMs - (Date.now() - startedAt);
+    if (!shouldAllowFallback || remainingMs < 12000) {
+      throw (
+        streamFailure ??
+        new Error(
+          `${this.label} (${config.modelName.trim()}) returned an empty stream. Try retrying or switching to "nvidia/nemotron-3.5-lightning:free".`
+        )
+      );
+    }
+
+    // Bounded non-streaming fallback only if stream closed quickly with 0 tokens and budget remains
     try {
-      return await this.fetchNonStreamingCompletion(base, config, options);
+      return await this.fetchNonStreamingCompletion(base, config, options, remainingMs);
     } catch (fallbackErr) {
-      if (streamFailure && !(fallbackErr instanceof Error && /rejected authentication|HTTP 40[123]/.test(fallbackErr.message))) {
+      if (streamFailure && !(fallbackErr instanceof Error && /rejected authentication|HTTP 40[012349]/.test(fallbackErr.message))) {
         throw fallbackErr instanceof Error ? fallbackErr : streamFailure;
       }
       throw fallbackErr;
@@ -1144,9 +1214,9 @@ class CustomCbbossAdapter implements ModelAdapter {
       throw new Error('ENGINE_UNCONFIGURED');
     }
 
-    const res = await fetchWithTimeout(
-      `${check.normalized}/v1/infer`,
-      {
+    const streamCtx = createStreamAbortContext(config.timeoutMs, options.signal);
+    try {
+      const res = await fetch(`${check.normalized}/v1/infer`, {
         method: 'POST',
         headers: buildHeaders(config),
         body: JSON.stringify({
@@ -1155,69 +1225,77 @@ class CustomCbbossAdapter implements ModelAdapter {
           max_context_tokens: config.maxContextTokens,
           stream: true,
         }),
-      },
-      config.timeoutMs,
-      options.signal
-    );
+        signal: streamCtx.signal,
+      });
+      streamCtx.markHeadersReceived();
 
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '');
-      throw new Error(formatUpstreamHttpError(this.label, res.status, detail, 'CBBOSS_MODEL_API_KEY'));
-    }
+      if (!res.ok) {
+        const detail = await res.text().catch(() => '');
+        throw new Error(formatUpstreamHttpError(this.label, res.status, detail, 'CBBOSS_MODEL_API_KEY'));
+      }
 
-    const contentType = res.headers.get('content-type') || '';
-    if (contentType.includes('application/json')) {
-      const data = (await res.json()) as { text?: string; output?: string };
-      const text = data.text ?? data.output ?? '';
-      if (text) options.onToken(text);
-      return text;
-    }
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        const data = (await res.json()) as { text?: string; output?: string };
+        const text = data.text ?? data.output ?? '';
+        if (text) options.onToken(text);
+        return text;
+      }
 
-    if (!res.body) return '';
+      if (!res.body) return '';
 
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let fullText = '';
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let fullText = '';
 
-    const handleCustomLine = (line: string) => {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('data:')) return;
-      const raw = trimmed.slice(5).trim();
-      if (!raw || raw === '[DONE]') return;
-      try {
-        const parsed = JSON.parse(raw) as { token?: string; text?: string };
-        const delta = parsed.token ?? parsed.text ?? '';
-        if (delta) {
-          fullText += delta;
-          options.onToken(delta);
+      const handleCustomLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) return;
+        const raw = trimmed.slice(5).trim();
+        if (!raw || raw === '[DONE]') return;
+        try {
+          const parsed = JSON.parse(raw) as { token?: string; text?: string };
+          const delta = parsed.token ?? parsed.text ?? '';
+          if (delta) {
+            streamCtx.markActivity(true);
+            fullText += delta;
+            options.onToken(delta);
+          }
+        } catch {
+          // Ignore malformed keepalive lines
         }
-      } catch {
-        // Ignore malformed keepalive lines
+      };
+
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() ?? '';
+
+          for (const line of lines) {
+            handleCustomLine(line);
+          }
+        }
+
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          for (const line of buffer.split(/\r?\n/)) {
+            handleCustomLine(line);
+          }
+        }
+      } finally {
+        streamCtx.abort();
+        void reader.cancel().catch(() => {});
       }
-    };
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() ?? '';
-
-      for (const line of lines) {
-        handleCustomLine(line);
-      }
+      return fullText;
+    } finally {
+      streamCtx.dispose();
     }
-
-    buffer += decoder.decode();
-    if (buffer.trim()) {
-      for (const line of buffer.split(/\r?\n/)) {
-        handleCustomLine(line);
-      }
-    }
-
-    return fullText;
   }
 }
 

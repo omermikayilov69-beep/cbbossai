@@ -58,9 +58,11 @@ import type {
   WorkspaceFile,
 } from '../src/shared/types.ts';
 import {
+  AuthVerificationError,
   clearSessionCookie,
   createAuthMiddlewares,
   extractBearerToken,
+  getFirebaseDiagnostics,
   isSuperAdminEmail,
   parseCookies,
   SESSION_COOKIE_NAME,
@@ -78,6 +80,7 @@ import {
   deleteConversationMessagesFromFirestore,
   deleteUserConversationFromFirestore,
   deleteUserMemoryInFirestore,
+  FirestoreRestError,
   getSystemConfigFromFirestore,
   getUserConversationFromFirestore,
   getUserMemorySettingsFromFirestore,
@@ -265,15 +268,24 @@ export function createApiApp(): express.Express {
     engine: EngineConfigStored;
     security: SecuritySettings;
     updatedBy?: string;
+    foundInFirestore: boolean;
   }> {
     const localEngine = storage.getEngineConfig();
     if (!idToken) {
-      return { engine: localEngine, security: { ...DEFAULT_SECURITY_SETTINGS } };
+      return {
+        engine: localEngine,
+        security: { ...DEFAULT_SECURITY_SETTINGS },
+        foundInFirestore: false,
+      };
     }
     try {
       const remote = await getSystemConfigFromFirestore(idToken);
       if (!remote) {
-        return { engine: localEngine, security: { ...DEFAULT_SECURITY_SETTINGS } };
+        return {
+          engine: localEngine,
+          security: { ...DEFAULT_SECURITY_SETTINGS },
+          foundInFirestore: false,
+        };
       }
       return {
         engine: {
@@ -295,10 +307,35 @@ export function createApiApp(): express.Express {
           maintenanceMode: remote.maintenanceMode,
         },
         updatedBy: remote.updatedBy,
+        foundInFirestore: true,
       };
     } catch {
-      return { engine: localEngine, security: { ...DEFAULT_SECURITY_SETTINGS } };
+      return {
+        engine: localEngine,
+        security: { ...DEFAULT_SECURITY_SETTINGS },
+        foundInFirestore: false,
+      };
     }
+  }
+
+  function sendRouteError(res: express.Response, err: unknown, fallbackMessage: string): void {
+    if (err instanceof FirestoreRestError) {
+      const isQuota = err.status === 429 || err.firestoreStatus === 'RESOURCE_EXHAUSTED';
+      res.status(isQuota ? 503 : 502).json({
+        error: isQuota
+          ? 'Cloud Firestore free-tier daily quota exceeded. Please wait briefly or try again after quota resets.'
+          : err.message,
+        code: isQuota ? 'firestore/resource-exhausted' : err.code,
+        stage: 'firestore_sync',
+        upstreamStatus: err.status,
+        operation: err.operation,
+        diagnostics: getFirebaseDiagnostics(),
+      });
+      return;
+    }
+    res.status(500).json({
+      error: err instanceof Error ? err.message : fallbackMessage,
+    });
   }
 
   function toSystemConfigPublic(
@@ -359,8 +396,26 @@ export function createApiApp(): express.Express {
           },
         });
       } catch (err) {
+        if (err instanceof AuthVerificationError) {
+          res.status(err.httpStatus).json({
+            authenticated: false,
+            user: null,
+            error: err.message,
+            code: err.code,
+            stage: err.stage,
+            diagnostics: getFirebaseDiagnostics(),
+          });
+          return;
+        }
         const msg = err instanceof Error ? err.message : 'Invalid or expired Google session token.';
-        res.status(401).json({ authenticated: false, user: null, error: msg });
+        res.status(401).json({
+          authenticated: false,
+          user: null,
+          error: msg,
+          code: 'auth/session-error',
+          stage: 'token_verification',
+          diagnostics: getFirebaseDiagnostics(),
+        });
       }
       return;
     }
@@ -402,33 +457,37 @@ export function createApiApp(): express.Express {
       .safeParse({ idToken: candidateToken });
 
     if (!parsed.success) {
-      res.status(400).json({ error: 'Valid Google session token is required.' });
+      res.status(400).json({
+        error: 'Valid Google session token is required.',
+        code: 'auth/invalid-request',
+        stage: 'request_validation',
+        diagnostics: getFirebaseDiagnostics(),
+      });
       return;
     }
 
     try {
       const verified = await verifyGoogleFirebaseIdToken(parsed.data.idToken);
-      const { engine, security } = await resolveSystemConfig(verified.idToken);
+      const { engine, security, foundInFirestore } = await resolveSystemConfig(verified.idToken);
 
       const profile = await syncUserProfileOnLogin(verified, security.allowRegistrations);
       if (profile.banned && !isSuperAdminEmail(profile.email)) {
         clearSessionCookie(req, res);
         res.status(403).json({
           error: 'Your account has been suspended by an administrator.',
+          code: 'auth/account-suspended',
+          stage: 'account_access',
           banned: true,
         });
         return;
       }
 
-      // Auto-seed global system config on Super Admin login if missing in Firestore
-      if (isSuperAdminEmail(verified.email)) {
-        const remote = await getSystemConfigFromFirestore(verified.idToken).catch(() => null);
-        if (!remote) {
-          await saveSystemConfigToFirestore(verified.idToken, verified.uid, {
-            ...engine,
-            ...security,
-          }).catch(() => {});
-        }
+      // Auto-seed global system config on Super Admin login only if missing in Firestore
+      if (isSuperAdminEmail(verified.email) && !foundInFirestore) {
+        await saveSystemConfigToFirestore(verified.idToken, verified.uid, {
+          ...engine,
+          ...security,
+        }).catch(() => {});
       }
 
       const cookieValue = signSessionCookieValue({
@@ -440,9 +499,39 @@ export function createApiApp(): express.Express {
       setSessionCookie(req, res, cookieValue);
       res.json({ authenticated: true, user: profile });
     } catch (err) {
+      if (err instanceof AuthVerificationError) {
+        res.status(err.httpStatus).json({
+          error: err.message,
+          code: err.code,
+          stage: err.stage,
+          diagnostics: getFirebaseDiagnostics(),
+        });
+        return;
+      }
+
+      if (err instanceof FirestoreRestError) {
+        const isQuota = err.status === 429 || err.firestoreStatus === 'RESOURCE_EXHAUSTED';
+        res.status(isQuota ? 503 : 502).json({
+          error: isQuota
+            ? 'Cloud Firestore free-tier quota exceeded while loading your profile (Firebase Google Sign-In succeeded). Please wait briefly or check Firestore quota.'
+            : err.message,
+          code: isQuota ? 'firestore/resource-exhausted' : err.code,
+          stage: 'firestore_sync',
+          upstreamStatus: err.status,
+          operation: err.operation,
+          diagnostics: getFirebaseDiagnostics(),
+        });
+        return;
+      }
+
       const msg = err instanceof Error ? err.message : 'Google authentication verification failed.';
-      const status = /disabled|suspended/i.test(msg) ? 403 : 401;
-      res.status(status).json({ error: msg });
+      const isForbidden = /disabled|suspended|registrations/i.test(msg);
+      res.status(isForbidden ? 403 : 401).json({
+        error: msg,
+        code: isForbidden ? 'auth/access-denied' : 'auth/session-failed',
+        stage: isForbidden ? 'account_access' : 'firestore_sync',
+        diagnostics: getFirebaseDiagnostics(),
+      });
     }
   });
 
@@ -461,9 +550,7 @@ export function createApiApp(): express.Express {
       }
       res.json({ user });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to load user profile.',
-      });
+      sendRouteError(res, err, 'Failed to load user profile.');
     }
   });
 
@@ -694,9 +781,7 @@ export function createApiApp(): express.Express {
       );
       res.json({ conversations: list });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to load conversations.',
-      });
+      sendRouteError(res, err, 'Failed to load conversations.');
     }
   });
 
@@ -728,9 +813,7 @@ export function createApiApp(): express.Express {
       );
       res.status(201).json({ conversation: conv });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to create conversation.',
-      });
+      sendRouteError(res, err, 'Failed to create conversation.');
     }
   });
 
@@ -747,9 +830,7 @@ export function createApiApp(): express.Express {
       }
       res.json({ conversation: conv });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to load conversation.',
-      });
+      sendRouteError(res, err, 'Failed to load conversation.');
     }
   });
 
@@ -778,24 +859,29 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      await updateUserConversationInFirestore(req.authUser!.idToken!, req.params.id, {
-        ...(parsed.data.title ? { title: parsed.data.title.trim() } : {}),
-        ...(parsed.data.mode ? { mode: parsed.data.mode } : {}),
-        ...(typeof parsed.data.ragEnabled === 'boolean'
+      const nextTitle = parsed.data.title ? parsed.data.title.trim() : undefined;
+      const patch = {
+        ...(nextTitle && nextTitle !== existing.title ? { title: nextTitle } : {}),
+        ...(parsed.data.mode && parsed.data.mode !== existing.mode ? { mode: parsed.data.mode } : {}),
+        ...(typeof parsed.data.ragEnabled === 'boolean' &&
+        parsed.data.ragEnabled !== existing.ragEnabled
           ? { ragEnabled: parsed.data.ragEnabled }
           : {}),
-      });
+      };
 
-      const updated = await getUserConversationFromFirestore(
-        req.authUser!.idToken!,
-        req.authUser!.uid,
-        req.params.id
-      );
-      res.json({ conversation: updated ?? existing });
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to update conversation.',
+      if (Object.keys(patch).length > 0) {
+        await updateUserConversationInFirestore(req.authUser!.idToken!, req.params.id, patch);
+      }
+
+      res.json({
+        conversation: {
+          ...existing,
+          ...patch,
+          updatedAt: Object.keys(patch).length > 0 ? new Date().toISOString() : existing.updatedAt,
+        },
       });
+    } catch (err) {
+      sendRouteError(res, err, 'Failed to update conversation.');
     }
   });
 
@@ -812,9 +898,7 @@ export function createApiApp(): express.Express {
       }
       res.json({ ok: true });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to delete conversation.',
-      });
+      sendRouteError(res, err, 'Failed to delete conversation.');
     }
   });
 
@@ -835,9 +919,7 @@ export function createApiApp(): express.Express {
         memories,
       });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to load Smart Memory.',
-      });
+      sendRouteError(res, err, 'Failed to load Smart Memory.');
     }
   });
 
@@ -856,9 +938,7 @@ export function createApiApp(): express.Express {
       );
       res.json(saved);
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to update Smart Memory settings.',
-      });
+      sendRouteError(res, err, 'Failed to update Smart Memory settings.');
     }
   });
 
@@ -927,9 +1007,7 @@ export function createApiApp(): express.Express {
       });
       res.status(201).json({ memory });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to save memory.',
-      });
+      sendRouteError(res, err, 'Failed to save memory.');
     }
   });
 
@@ -989,9 +1067,7 @@ export function createApiApp(): express.Express {
       }
       res.json({ memory: updated });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to update memory.',
-      });
+      sendRouteError(res, err, 'Failed to update memory.');
     }
   });
 
@@ -1008,9 +1084,7 @@ export function createApiApp(): express.Express {
       }
       res.json({ ok: true });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to delete memory.',
-      });
+      sendRouteError(res, err, 'Failed to delete memory.');
     }
   });
 
@@ -1022,9 +1096,7 @@ export function createApiApp(): express.Express {
       );
       res.json({ ok: true, deleted });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to clear Smart Memory.',
-      });
+      sendRouteError(res, err, 'Failed to clear Smart Memory.');
     }
   });
 
@@ -1094,14 +1166,40 @@ export function createApiApp(): express.Express {
       }
     }
 
-    const [conv, memorySettings, allUserMemories] = await Promise.all([
-      getUserConversationFromFirestore(idToken, uid, conversationId),
-      getUserMemorySettingsFromFirestore(idToken, uid).catch(() => ({
-        memoryEnabled: true,
-        updatedAt: '',
-      })),
-      listUserMemoriesFromFirestore(idToken, uid).catch(() => [] as UserMemory[]),
-    ]);
+    let conv: Awaited<ReturnType<typeof getUserConversationFromFirestore>> = null;
+    let memorySettings: Awaited<ReturnType<typeof getUserMemorySettingsFromFirestore>> = {
+      memoryEnabled: true,
+      updatedAt: '',
+    };
+    let allUserMemories: UserMemory[] = [];
+
+    try {
+      const [loadedConv, loadedMemSettings, loadedMemories] = await Promise.all([
+        getUserConversationFromFirestore(idToken, uid, conversationId),
+        getUserMemorySettingsFromFirestore(idToken, uid).catch(() => ({
+          memoryEnabled: true,
+          updatedAt: '',
+        })),
+        listUserMemoriesFromFirestore(idToken, uid).catch(() => [] as UserMemory[]),
+      ]);
+      conv = loadedConv;
+      memorySettings = loadedMemSettings;
+      allUserMemories = loadedMemories;
+    } catch (err) {
+      const isQuota =
+        err instanceof FirestoreRestError &&
+        (err.status === 429 || err.firestoreStatus === 'RESOURCE_EXHAUSTED');
+      res.status(isQuota ? 503 : 500).json({
+        error: isQuota
+          ? 'Firestore quota exceeded while loading conversation. Please try again shortly.'
+          : err instanceof Error
+            ? err.message
+            : 'Failed to load conversation.',
+        code: err instanceof FirestoreRestError ? err.code : 'firestore/read-failed',
+      });
+      return;
+    }
+
     if (!conv) {
       res.status(404).json({ error: 'Conversation not found.' });
       return;
@@ -1153,19 +1251,36 @@ export function createApiApp(): express.Express {
       ) {
         conv.title = deriveTitle(effectivePrompt || attachments[0]?.name || 'New Conversation');
       }
-      await appendConversationMessageInFirestore(idToken, uid, conversationId, userMsg, {
-        title: conv.title,
-        mode: activeMode,
-        ragEnabled: activeRag,
-        messageCount: conv.messages.length,
-      });
+      try {
+        await appendConversationMessageInFirestore(idToken, uid, conversationId, userMsg, {
+          title: conv.title,
+          mode: activeMode,
+          ragEnabled: activeRag,
+          messageCount: conv.messages.length,
+        });
+      } catch (err) {
+        const isQuota =
+          err instanceof FirestoreRestError &&
+          (err.status === 429 || err.firestoreStatus === 'RESOURCE_EXHAUSTED');
+        res.status(isQuota ? 503 : 500).json({
+          error: isQuota
+            ? 'Firestore quota exceeded while saving your message. Please try again shortly.'
+            : err instanceof Error
+              ? err.message
+              : 'Failed to save message.',
+          code: err instanceof FirestoreRestError ? err.code : 'firestore/write-failed',
+        });
+        return;
+      }
     }
 
     // Prepare SSE stream
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
+    res.write(': stream-open\n\n');
 
     const sendEvent = (event: string, data: unknown) => {
       if (res.writableEnded || res.destroyed) return;
@@ -1304,12 +1419,36 @@ export function createApiApp(): express.Express {
       return;
     }
 
+    const CHAT_STREAM_MAX_BUDGET_MS = 110_000;
+    const POST_STREAM_PERSIST_TIMEOUT_MS = 8500;
+    const streamStartedAt = Date.now();
     const abortController = new AbortController();
+    let clientDisconnected = false;
+    let budgetExceeded = false;
+
+    const withPersistTimeout = <T,>(promise: Promise<T>): Promise<T | null> =>
+      Promise.race([
+        promise,
+        new Promise<null>((resolve) =>
+          setTimeout(() => resolve(null), POST_STREAM_PERSIST_TIMEOUT_MS)
+        ),
+      ]).catch(() => null);
+
+    req.on('aborted', () => {
+      clientDisconnected = true;
+      abortController.abort();
+    });
     res.on('close', () => {
       if (!res.writableEnded) {
+        clientDisconnected = true;
         abortController.abort();
       }
     });
+
+    const deadlineTimer = setTimeout(() => {
+      budgetExceeded = true;
+      abortController.abort();
+    }, CHAT_STREAM_MAX_BUDGET_MS);
 
     const adapter = getModelAdapter(config.adapter);
     let accumulated = '';
@@ -1321,7 +1460,12 @@ export function createApiApp(): express.Express {
     }, 5000);
 
     try {
-      await adapter.streamChat(config, {
+      const boundedConfig: EngineConfigStored = {
+        ...config,
+        timeoutMs: Math.min(Math.max(config.timeoutMs, 15000), 90000),
+      };
+
+      await adapter.streamChat(boundedConfig, {
         messages: inferenceMessages,
         signal: abortController.signal,
         onToken: (token) => {
@@ -1375,8 +1519,14 @@ export function createApiApp(): express.Express {
         );
         let repairAttempted = false;
         let repairedAutomatically = false;
+        const remainingBudgetMs = CHAT_STREAM_MAX_BUDGET_MS - (Date.now() - streamStartedAt);
 
-        if (blockingSyntaxErrors > 0 && config.autoRepairPass && !abortController.signal.aborted) {
+        if (
+          blockingSyntaxErrors > 0 &&
+          config.autoRepairPass &&
+          !abortController.signal.aborted &&
+          remainingBudgetMs > 28_000
+        ) {
           repairAttempted = true;
           const errorReport = results
             .filter((r) => r.errors > 0)
@@ -1397,9 +1547,9 @@ export function createApiApp(): express.Express {
 
           let repairedText = '';
           try {
-            const repairConfig = {
+            const repairConfig: EngineConfigStored = {
               ...config,
-              timeoutMs: Math.min(config.timeoutMs, 25000),
+              timeoutMs: Math.min(20_000, remainingBudgetMs - 10_000),
             };
             await adapter.streamChat(repairConfig, {
               messages: [
@@ -1460,33 +1610,38 @@ export function createApiApp(): express.Express {
           ? extractCandidateMemories(effectivePrompt, accumulated, allUserMemories)
           : [];
 
-      const [, , ...memoryWriteResults] = await Promise.allSettled([
-        appendConversationMessageInFirestore(idToken, uid, conversationId, assistantMsg, {
-          messageCount: conv.messages.length,
-        }),
-        recordAiUsageInFirestore(idToken, {
-          userId: uid,
-          userEmail: req.authUser!.email,
-          adapter: config.adapter,
-          modelName: config.modelName || 'cbboss-default',
-          mode: activeMode,
-          success: true,
-          latencyMs: Date.now() - requestStarted,
-        }),
-        ...memoryCandidates.map((cand) =>
-          createUserMemoryInFirestore(idToken, uid, {
-            content: cand.content,
-            category: cand.category,
-            source: 'auto',
-            keywords: cand.keywords,
-          })
-        ),
-      ]);
+      const persistResult = await withPersistTimeout(
+        Promise.allSettled([
+          appendConversationMessageInFirestore(idToken, uid, conversationId, assistantMsg, {
+            messageCount: conv.messages.length,
+          }),
+          recordAiUsageInFirestore(idToken, {
+            userId: uid,
+            userEmail: req.authUser!.email,
+            adapter: config.adapter,
+            modelName: config.modelName || 'cbboss-default',
+            mode: activeMode,
+            success: true,
+            latencyMs: Date.now() - requestStarted,
+          }),
+          ...memoryCandidates.map((cand) =>
+            createUserMemoryInFirestore(idToken, uid, {
+              content: cand.content,
+              category: cand.category,
+              source: 'auto',
+              keywords: cand.keywords,
+            })
+          ),
+        ])
+      );
 
       const savedMemories: UserMemory[] = [];
-      for (const item of memoryWriteResults) {
-        if (item.status === 'fulfilled' && item.value) {
-          savedMemories.push(item.value);
+      if (Array.isArray(persistResult)) {
+        const memoryWriteResults = persistResult.slice(2);
+        for (const item of memoryWriteResults) {
+          if (item.status === 'fulfilled' && item.value && typeof item.value === 'object' && 'id' in item.value) {
+            savedMemories.push(item.value as UserMemory);
+          }
         }
       }
 
@@ -1495,9 +1650,8 @@ export function createApiApp(): express.Express {
         conversation: conv,
         savedMemories,
       });
-      res.end();
     } catch (err) {
-      if (abortController.signal.aborted) {
+      if (abortController.signal.aborted && clientDisconnected && !budgetExceeded) {
         if (accumulated.trim().length > 0) {
           const partialMsg: ChatMessage = {
             id: `msg_${crypto.randomUUID().slice(0, 12)}`,
@@ -1510,15 +1664,22 @@ export function createApiApp(): express.Express {
             retrievedChunks: retrievedChunks.length > 0 ? retrievedChunks : undefined,
           };
           conv.messages.push(partialMsg);
-          await appendConversationMessageInFirestore(idToken, uid, conversationId, partialMsg, {
-            messageCount: conv.messages.length,
-          }).catch(() => {});
+          await withPersistTimeout(
+            appendConversationMessageInFirestore(idToken, uid, conversationId, partialMsg, {
+              messageCount: conv.messages.length,
+            })
+          );
         }
-        res.end();
         return;
       }
 
-      const detail = err instanceof Error ? err.message : 'Model server request failed.';
+      const rawDetail = budgetExceeded
+        ? `Upstream model "${config.modelName || adapter.label}" exceeded the 110s server streaming deadline and was stopped cleanly.`
+        : err instanceof Error
+          ? err.message
+          : 'Model server request failed.';
+      const detail = rawDetail;
+
       const noticeCode: ChatMessage['noticeCode'] =
         /rejected authentication|HTTP 401|HTTP 403/i.test(detail)
           ? 'engine_auth_required'
@@ -1543,26 +1704,31 @@ export function createApiApp(): express.Express {
       };
       conv.messages.push(noticeMsg);
 
-      await Promise.allSettled([
-        appendConversationMessageInFirestore(idToken, uid, conversationId, noticeMsg, {
-          messageCount: conv.messages.length,
-        }),
-        recordAiUsageInFirestore(idToken, {
-          userId: uid,
-          userEmail: req.authUser!.email,
-          adapter: config.adapter,
-          modelName: config.modelName || 'cbboss-default',
-          mode: activeMode,
-          success: false,
-          latencyMs: Date.now() - requestStarted,
-        }),
-      ]);
+      await withPersistTimeout(
+        Promise.allSettled([
+          appendConversationMessageInFirestore(idToken, uid, conversationId, noticeMsg, {
+            messageCount: conv.messages.length,
+          }),
+          recordAiUsageInFirestore(idToken, {
+            userId: uid,
+            userEmail: req.authUser!.email,
+            adapter: config.adapter,
+            modelName: config.modelName || 'cbboss-default',
+            mode: activeMode,
+            success: false,
+            latencyMs: Date.now() - requestStarted,
+          }),
+        ])
+      );
 
       sendEvent('notice', { message: noticeMsg });
       sendEvent('done', { conversation: conv });
-      if (!res.writableEnded) res.end();
     } finally {
       clearInterval(keepaliveTimer);
+      clearTimeout(deadlineTimer);
+      if (!res.writableEnded) {
+        res.end();
+      }
     }
   });
 
@@ -2205,9 +2371,7 @@ export function createApiApp(): express.Express {
       };
       res.json(payload);
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to load Admin Dashboard overview.',
-      });
+      sendRouteError(res, err, 'Failed to load Admin Dashboard overview.');
     }
   });
 
@@ -2245,9 +2409,7 @@ export function createApiApp(): express.Express {
       });
       res.json({ user: updated });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to update suspension status.',
-      });
+      sendRouteError(res, err, 'Failed to update suspension status.');
     }
   });
 
@@ -2281,9 +2443,7 @@ export function createApiApp(): express.Express {
       });
       res.json({ user: updated });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to update user role.',
-      });
+      sendRouteError(res, err, 'Failed to update user role.');
     }
   });
 

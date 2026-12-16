@@ -28,6 +28,44 @@ import type {
 } from '../shared/types';
 import { getFreshIdToken } from './firebase';
 
+export interface ApiErrorDiagnostics {
+  projectId?: string | null;
+  firestoreDatabaseId?: string | null;
+  configSource?: string;
+  hasServiceAccountEnv?: boolean;
+  serviceAccountProjectMatch?: boolean | null;
+}
+
+export class ApiRequestError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly stage?: string;
+  readonly upstreamStatus?: number;
+  readonly operation?: string;
+  readonly diagnostics?: ApiErrorDiagnostics;
+
+  constructor(
+    message: string,
+    options: {
+      status: number;
+      code?: string;
+      stage?: string;
+      upstreamStatus?: number;
+      operation?: string;
+      diagnostics?: ApiErrorDiagnostics;
+    }
+  ) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = options.status;
+    this.code = options.code;
+    this.stage = options.stage;
+    this.upstreamStatus = options.upstreamStatus;
+    this.operation = options.operation;
+    this.diagnostics = options.diagnostics;
+  }
+}
+
 async function buildAuthHeaders(extra?: HeadersInit): Promise<Headers> {
   const headers = new Headers(extra);
   if (!headers.has('Content-Type')) {
@@ -48,13 +86,27 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     credentials: 'include',
     headers,
   });
-  const data = await res.json().catch(() => ({}));
+  const data = (await res.json().catch(() => ({}))) as {
+    error?: unknown;
+    code?: unknown;
+    stage?: unknown;
+    upstreamStatus?: unknown;
+    operation?: unknown;
+    diagnostics?: ApiErrorDiagnostics;
+  };
   if (!res.ok) {
     const msg =
-      typeof (data as { error?: unknown }).error === 'string'
-        ? (data as { error: string }).error
+      typeof data.error === 'string'
+        ? data.error
         : `Request failed (HTTP ${res.status})`;
-    throw new Error(msg);
+    throw new ApiRequestError(msg, {
+      status: res.status,
+      code: typeof data.code === 'string' ? data.code : undefined,
+      stage: typeof data.stage === 'string' ? data.stage : undefined,
+      upstreamStatus: typeof data.upstreamStatus === 'number' ? data.upstreamStatus : undefined,
+      operation: typeof data.operation === 'string' ? data.operation : undefined,
+      diagnostics: data.diagnostics,
+    });
   }
   return data as T;
 }
@@ -283,9 +335,18 @@ export const api = {
     });
 
     if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      throw new Error(
-        (data as { error?: string }).error || `Stream failed (HTTP ${res.status})`
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: unknown;
+        code?: unknown;
+        stage?: unknown;
+      };
+      throw new ApiRequestError(
+        typeof data.error === 'string' ? data.error : `Stream failed (HTTP ${res.status})`,
+        {
+          status: res.status,
+          code: typeof data.code === 'string' ? data.code : undefined,
+          stage: typeof data.stage === 'string' ? data.stage : undefined,
+        }
       );
     }
     if (!res.body) {
@@ -337,24 +398,28 @@ export const api = {
       }
     };
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
 
-      const parts = buffer.split(/\r?\n\r?\n/);
-      buffer = parts.pop() ?? '';
+        const parts = buffer.split(/\r?\n\r?\n/);
+        buffer = parts.pop() ?? '';
 
-      for (const block of parts) {
-        if (block.trim()) processBlock(block);
+        for (const block of parts) {
+          if (block.trim()) processBlock(block);
+        }
       }
-    }
 
-    buffer += decoder.decode();
-    if (buffer.trim()) {
-      for (const block of buffer.split(/\r?\n\r?\n/)) {
-        if (block.trim()) processBlock(block);
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const block of buffer.split(/\r?\n\r?\n/)) {
+          if (block.trim()) processBlock(block);
+        }
       }
+    } finally {
+      await reader.cancel().catch(() => {});
     }
 
     return { receivedDone, receivedNotice };

@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { onAuthStateChanged } from 'firebase/auth';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
+  AlertTriangle,
   Ban,
   BookOpen,
   Brain,
@@ -16,6 +17,7 @@ import {
   LogOut,
   Menu,
   MessageSquare,
+  RefreshCw,
   Server,
   Shield,
   X,
@@ -25,7 +27,7 @@ import type {
   EngineHealthResult,
   SystemConfigPublic,
 } from './shared/types';
-import { api, type SystemStatus } from './lib/api';
+import { api, ApiRequestError, type SystemStatus } from './lib/api';
 import {
   auth,
   signInWithGoogle,
@@ -38,7 +40,11 @@ import { KnowledgeView } from './components/KnowledgeView';
 import { WorkspaceView } from './components/WorkspaceView';
 import { RobloxView } from './components/RobloxView';
 import { TrainingView } from './components/TrainingView';
-import { LoginView } from './components/LoginView';
+import {
+  formatAuthErrorDisplay,
+  LoginView,
+  type AuthErrorDisplay,
+} from './components/LoginView';
 import { AdminDashboardView } from './components/AdminDashboardView';
 import { SmartMemoryView } from './components/SmartMemoryView';
 
@@ -84,8 +90,17 @@ const BASE_NAV_ITEMS: Array<{
 
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<AuthErrorDisplay | null>(null);
+  const [firebaseAuthUser, setFirebaseAuthUser] = useState<FirebaseUser | null>(null);
+  const [quotaSyncError, setQuotaSyncError] = useState<AuthErrorDisplay | null>(null);
+  const [retryingSync, setRetryingSync] = useState(false);
   const [currentUser, setCurrentUser] = useState<AuthUserProfile | null>(null);
+  const inFlightSessionRef = useRef<{ uid: string; promise: Promise<AuthUserProfile> } | null>(null);
+  const lastCompletedSessionRef = useRef<{ uid: string; user: AuthUserProfile; at: number } | null>(
+    null
+  );
+  const lastStatusRefreshRef = useRef<number>(0);
+  const statusInFlightRef = useRef<Promise<void> | null>(null);
 
   const [activeTab, setActiveTab] = useState<NavTab>('chat');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -116,12 +131,51 @@ export default function App() {
     }
   }, [activeTab, navItems]);
 
+  const syncBackendSession = useCallback(
+    async (firebaseUser: FirebaseUser, forceRefreshToken = false): Promise<AuthUserProfile> => {
+      const uid = firebaseUser.uid;
+      if (inFlightSessionRef.current?.uid === uid) {
+        return inFlightSessionRef.current.promise;
+      }
+      if (
+        lastCompletedSessionRef.current?.uid === uid &&
+        Date.now() - lastCompletedSessionRef.current.at < 5_000
+      ) {
+        return lastCompletedSessionRef.current.user;
+      }
+
+      const promise = (async () => {
+        const idToken = await firebaseUser.getIdToken(forceRefreshToken);
+        const { user } = await api.createSession(idToken);
+        lastCompletedSessionRef.current = { uid, user, at: Date.now() };
+        return user;
+      })().finally(() => {
+        if (inFlightSessionRef.current?.uid === uid) {
+          inFlightSessionRef.current = null;
+        }
+      });
+
+      inFlightSessionRef.current = { uid, promise };
+      return promise;
+    },
+    []
+  );
+
+  const isQuotaError = (err: unknown): boolean =>
+    err instanceof ApiRequestError &&
+    (err.code === 'firestore/resource-exhausted' || err.status === 503 || err.upstreamStatus === 429);
+
   // Listen to Firebase Auth state & verify identity with backend server
   useEffect(() => {
     void testFirestoreConnection();
 
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       if (!firebaseUser) {
+        inFlightSessionRef.current = null;
+        lastCompletedSessionRef.current = null;
+        statusInFlightRef.current = null;
+        setFirebaseAuthUser(null);
+        setQuotaSyncError(null);
         setCurrentUser(null);
         setStatus(null);
         setEngineConfig(null);
@@ -130,17 +184,25 @@ export default function App() {
         return;
       }
 
+      setFirebaseAuthUser(firebaseUser);
       try {
         setAuthError(null);
-        const idToken = await firebaseUser.getIdToken();
-        const { user } = await api.createSession(idToken);
+        setQuotaSyncError(null);
+        const user = await syncBackendSession(firebaseUser, false);
         setCurrentUser(user);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Unable to verify Google account.';
-        setAuthError(msg);
+        const display = formatAuthErrorDisplay(err);
         setCurrentUser(null);
-        if (/suspended|disabled/i.test(msg)) {
-          await signOutGoogle().catch(() => {});
+        if (isQuotaError(err)) {
+          // User IS authenticated via Google Firebase Auth; surface temporary Firestore quota state instead of LoginView
+          setQuotaSyncError(display);
+          setAuthError(null);
+        } else {
+          setQuotaSyncError(null);
+          setAuthError(display);
+          if (/suspended|disabled/i.test(display.message)) {
+            await signOutGoogle().catch(() => {});
+          }
         }
       } finally {
         setAuthReady(true);
@@ -148,50 +210,82 @@ export default function App() {
     });
 
     return () => unsubscribe();
-  }, []);
+  }, [syncBackendSession]);
+
+  const currentUserUid = currentUser?.uid ?? null;
+  const currentUserBanned = Boolean(currentUser?.banned);
 
   const refreshStatus = useCallback(async () => {
-    if (!currentUser || currentUser.banned) return;
-    try {
-      const data = await api.getStatus();
-      setStatus(data);
-      setEngineConfig(data.engine);
-      if (data.user) {
-        setCurrentUser(data.user);
-      }
-    } catch {
-      // Backend still starting or session invalidated
+    if (!currentUserUid || currentUserBanned) return;
+    if (statusInFlightRef.current) {
+      return statusInFlightRef.current;
     }
-  }, [currentUser]);
+    lastStatusRefreshRef.current = Date.now();
+    const task = (async () => {
+      try {
+        const data = await api.getStatus();
+        setStatus(data);
+        setEngineConfig(data.engine);
+        const nextUser = data.user;
+        if (nextUser) {
+          setCurrentUser((prev) => {
+            if (
+              prev &&
+              prev.uid === nextUser.uid &&
+              prev.role === nextUser.role &&
+              prev.banned === nextUser.banned &&
+              prev.displayName === nextUser.displayName &&
+              prev.photoURL === nextUser.photoURL &&
+              prev.requestCount === nextUser.requestCount
+            ) {
+              return prev;
+            }
+            return nextUser;
+          });
+        }
+      } catch {
+        // Backend temporarily unavailable or quota tight
+      } finally {
+        statusInFlightRef.current = null;
+      }
+    })();
+    statusInFlightRef.current = task;
+    return task;
+  }, [currentUserUid, currentUserBanned]);
 
   useEffect(() => {
-    if (!currentUser || currentUser.banned) return;
+    if (!currentUserUid || currentUserBanned) return;
     void refreshStatus();
-    const onFocus = () => {
+    const STATUS_FOCUS_COOLDOWN_MS = 60_000;
+    const maybeRefreshOnReturn = () => {
+      if (Date.now() - lastStatusRefreshRef.current < STATUS_FOCUS_COOLDOWN_MS) {
+        return;
+      }
       void refreshStatus();
     };
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
-        void refreshStatus();
+        maybeRefreshOnReturn();
       }
     };
-    window.addEventListener('focus', onFocus);
+    window.addEventListener('focus', maybeRefreshOnReturn);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('focus', maybeRefreshOnReturn);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [currentUser, refreshStatus]);
+  }, [currentUserUid, currentUserBanned, refreshStatus]);
 
   // Check active model server health once authenticated & config loads
   useEffect(() => {
-    if (!currentUser || currentUser.banned || !engineConfig) return;
+    if (!currentUserUid || currentUserBanned || !engineConfig) return;
     void api
       .checkEngineHealth()
       .then((res) => setEngineHealth(res))
       .catch(() => {});
   }, [
-    currentUser,
+    currentUserUid,
+    currentUserBanned,
     engineConfig?.adapter,
     engineConfig?.endpoint,
     engineConfig?.modelName,
@@ -200,21 +294,73 @@ export default function App() {
 
   const handleGoogleLogin = async () => {
     setAuthError(null);
+    setQuotaSyncError(null);
     const fbUser = await signInWithGoogle();
-    const idToken = await fbUser.getIdToken(true);
-    const { user } = await api.createSession(idToken);
-    setCurrentUser(user);
+    setFirebaseAuthUser(fbUser);
+    try {
+      const user = await syncBackendSession(fbUser, true);
+      setCurrentUser(user);
+    } catch (err) {
+      if (isQuotaError(err)) {
+        setQuotaSyncError(formatAuthErrorDisplay(err));
+        return;
+      }
+      throw err;
+    }
+  };
+
+  const handleRetryQuotaSync = async () => {
+    if (!firebaseAuthUser || retryingSync) return;
+    setRetryingSync(true);
+    try {
+      const user = await syncBackendSession(firebaseAuthUser, true);
+      setQuotaSyncError(null);
+      setAuthError(null);
+      setCurrentUser(user);
+    } catch (err) {
+      const display = formatAuthErrorDisplay(err);
+      if (isQuotaError(err)) {
+        setQuotaSyncError(display);
+      } else {
+        setQuotaSyncError(null);
+        setAuthError(display);
+      }
+    } finally {
+      setRetryingSync(false);
+    }
   };
 
   const handleLogout = async () => {
+    inFlightSessionRef.current = null;
+    lastCompletedSessionRef.current = null;
+    statusInFlightRef.current = null;
+    lastStatusRefreshRef.current = 0;
     await api.logout().catch(() => {});
     await signOutGoogle().catch(() => {});
+    setFirebaseAuthUser(null);
+    setQuotaSyncError(null);
     setCurrentUser(null);
     setStatus(null);
     setEngineConfig(null);
     setEngineHealth(null);
     setActiveTab('chat');
   };
+
+  const handleDataChanged = useCallback(() => {
+    void refreshStatus();
+  }, [refreshStatus]);
+
+  const handleSystemConfigUpdated = useCallback(
+    (cfg: SystemConfigPublic) => {
+      setEngineConfig(cfg);
+      void refreshStatus();
+    },
+    [refreshStatus]
+  );
+
+  const handleHealthUpdated = useCallback((res: EngineHealthResult) => {
+    setEngineHealth(res);
+  }, []);
 
   const handleSendCodeToWorkspace = async (code: string, language: string) => {
     const extMap: Record<string, string> = {
@@ -249,6 +395,84 @@ export default function App() {
           <div className="cbboss-core flex flex-col items-center justify-center gap-3 bg-[#050505]">
             <Loader2 className="h-5 w-5 animate-spin text-white" />
             <span className="text-xs text-neutral-400">Initializing CBBOSS AI session...</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Authenticated with Google Firebase Auth, but Firestore free-tier daily quota is temporarily exhausted
+  if (!currentUser && firebaseAuthUser && quotaSyncError) {
+    return (
+      <div className="cbboss-stage text-neutral-100">
+        <div className="cbboss-frame">
+          <div className="cbboss-core flex flex-col items-center justify-center bg-[#050505] px-4 py-10">
+            <div className="glass-surface w-full max-w-md rounded-2xl p-7 space-y-5">
+              <div className="flex items-start gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/20 bg-white/[0.06]">
+                  <AlertTriangle className="h-5 w-5 text-white" />
+                </div>
+                <div className="min-w-0">
+                  <h1 className="text-base font-semibold text-white">
+                    Temporary Database Quota Reached
+                  </h1>
+                  <p className="mt-0.5 text-xs text-neutral-400">
+                    Signed in as{' '}
+                    <span className="font-mono text-neutral-200">
+                      {firebaseAuthUser.email || firebaseAuthUser.displayName || 'Google user'}
+                    </span>
+                  </p>
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-white/15 bg-white/[0.04] p-3.5 text-xs text-neutral-300 space-y-2 leading-relaxed">
+                <p>
+                  Your Google authentication succeeded, but Cloud Firestore returned a quota limit
+                  while syncing your user profile. Free-tier daily quotas reset at midnight Pacific.
+                </p>
+                <div className="font-mono text-[10px] text-neutral-400 break-all border-t border-white/[0.08] pt-2">
+                  {[
+                    quotaSyncError.code ? `code: ${quotaSyncError.code}` : null,
+                    quotaSyncError.stage ? `stage: ${quotaSyncError.stage}` : null,
+                    quotaSyncError.projectId ? `project: ${quotaSyncError.projectId}` : null,
+                    quotaSyncError.upstreamStatus
+                      ? `upstream: HTTP ${quotaSyncError.upstreamStatus}`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => void handleRetryQuotaSync()}
+                  disabled={retryingSync}
+                  className="btn-primary-silver flex-1 inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-50"
+                >
+                  {retryingSync ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>Retrying...</span>
+                    </>
+                  ) : (
+                    <>
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>Retry Profile Sync</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="btn-glass inline-flex items-center justify-center gap-1.5 rounded-lg px-4 py-2 text-xs font-medium"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span>Sign out</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -517,7 +741,7 @@ export default function App() {
                     if (isSuperAdmin) setActiveTab('engine');
                   }}
                   onSendCodeToWorkspace={(code, lang) => void handleSendCodeToWorkspace(code, lang)}
-                  onDataChanged={() => void refreshStatus()}
+                  onDataChanged={handleDataChanged}
                   onRefreshHealth={() =>
                     void api
                       .checkEngineHealth({ force: true })
@@ -527,39 +751,33 @@ export default function App() {
                 />
               )}
               {activeTab === 'memory' && (
-                <SmartMemoryView onDataChanged={() => void refreshStatus()} />
+                <SmartMemoryView onDataChanged={handleDataChanged} />
               )}
               {activeTab === 'workspace' && (
                 <WorkspaceView
-                  onDataChanged={() => void refreshStatus()}
+                  onDataChanged={handleDataChanged}
                   refreshSignal={workspaceRefresh}
                 />
               )}
               {activeTab === 'knowledge' && (
-                <KnowledgeView onDataChanged={() => void refreshStatus()} />
+                <KnowledgeView onDataChanged={handleDataChanged} />
               )}
               {activeTab === 'roblox' && (
                 <RobloxView
                   onImportedToWorkspace={() => {
                     setWorkspaceRefresh((n) => n + 1);
-                    void refreshStatus();
+                    handleDataChanged();
                   }}
                 />
               )}
               {activeTab === 'training' && (
-                <TrainingView onDataChanged={() => void refreshStatus()} />
+                <TrainingView onDataChanged={handleDataChanged} />
               )}
               {activeTab === 'admin' && isAdmin && (
                 <AdminDashboardView
                   currentUser={currentUser}
-                  onSystemConfigUpdated={(cfg) => {
-                    setEngineConfig(cfg);
-                    void refreshStatus();
-                  }}
-                  onHealthUpdated={(res) => {
-                    setEngineHealth(res);
-                    void refreshStatus();
-                  }}
+                  onSystemConfigUpdated={handleSystemConfigUpdated}
+                  onHealthUpdated={handleHealthUpdated}
                 />
               )}
               {activeTab === 'engine' && isSuperAdmin && (
@@ -573,12 +791,9 @@ export default function App() {
                       allowRegistrations: engineConfig?.allowRegistrations ?? true,
                       maintenanceMode: engineConfig?.maintenanceMode ?? false,
                     });
-                    void refreshStatus();
+                    handleDataChanged();
                   }}
-                  onHealthUpdated={(res) => {
-                    setEngineHealth(res);
-                    void refreshStatus();
-                  }}
+                  onHealthUpdated={handleHealthUpdated}
                 />
               )}
             </main>

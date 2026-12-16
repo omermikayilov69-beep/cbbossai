@@ -1,16 +1,75 @@
 import { useState } from 'react';
 import { AlertTriangle, Loader2, Lock, ShieldCheck } from 'lucide-react';
+import { ApiRequestError } from '../lib/api';
+
+export interface AuthErrorDisplay {
+  message: string;
+  code?: string;
+  stage?: string;
+  projectId?: string | null;
+  upstreamStatus?: number;
+}
 
 interface LoginViewProps {
   onGoogleLogin: () => Promise<void>;
-  externalError?: string | null;
+  externalError?: AuthErrorDisplay | string | null;
+}
+
+export function formatAuthErrorDisplay(err: unknown): AuthErrorDisplay {
+  if (err instanceof ApiRequestError) {
+    return {
+      message: err.message,
+      code: err.code || `http/${err.status}`,
+      stage: err.stage,
+      projectId: err.diagnostics?.projectId ?? null,
+      upstreamStatus: err.upstreamStatus,
+    };
+  }
+
+  const fbCode =
+    err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : undefined;
+  const raw = err instanceof Error ? err.message : 'Google Sign-In failed.';
+
+  if (fbCode === 'auth/popup-closed-by-user' || raw.includes('auth/popup-closed-by-user')) {
+    return {
+      message: 'Sign-in popup was closed before completing authentication.',
+      code: 'auth/popup-closed-by-user',
+      stage: 'google_popup',
+    };
+  }
+  if (fbCode === 'auth/popup-blocked' || raw.includes('auth/popup-blocked')) {
+    return {
+      message: 'Browser blocked the Google Sign-In popup. Allow popups for this site and try again.',
+      code: 'auth/popup-blocked',
+      stage: 'google_popup',
+    };
+  }
+  if (fbCode === 'auth/unauthorized-domain' || raw.includes('auth/unauthorized-domain')) {
+    return {
+      message:
+        'This domain is not yet listed in Firebase Authorized Domains. Add it in Firebase Console > Authentication > Settings > Authorized domains.',
+      code: 'auth/unauthorized-domain',
+      stage: 'google_popup',
+    };
+  }
+
+  return {
+    message: raw,
+    code: fbCode,
+    stage: fbCode ? 'firebase_client_auth' : undefined,
+  };
 }
 
 export function LoginView({ onGoogleLogin, externalError }: LoginViewProps) {
   const [loading, setLoading] = useState(false);
-  const [localError, setLocalError] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<AuthErrorDisplay | null>(null);
 
-  const errorText = externalError || localError;
+  const errorDisplay: AuthErrorDisplay | null =
+    typeof externalError === 'string'
+      ? { message: externalError }
+      : (externalError ?? localError);
 
   const handleClick = async () => {
     setLoading(true);
@@ -18,16 +77,7 @@ export function LoginView({ onGoogleLogin, externalError }: LoginViewProps) {
     try {
       await onGoogleLogin();
     } catch (err) {
-      const raw = err instanceof Error ? err.message : 'Google Sign-In failed.';
-      if (raw.includes('auth/popup-closed-by-user')) {
-        setLocalError('Sign-in popup was closed before completing authentication.');
-      } else if (raw.includes('auth/unauthorized-domain')) {
-        setLocalError(
-          'This domain is not yet listed in Firebase Authorized Domains. Add it in Firebase Console > Authentication > Settings > Authorized domains.'
-        );
-      } else {
-        setLocalError(raw);
-      }
+      setLocalError(formatAuthErrorDisplay(err));
     } finally {
       setLoading(false);
     }
@@ -74,10 +124,24 @@ export function LoginView({ onGoogleLogin, externalError }: LoginViewProps) {
               </p>
             </div>
 
-            {errorText && (
+            {errorDisplay && (
               <div className="mt-5 flex items-start gap-2.5 rounded-lg border border-white/20 bg-white/[0.05] px-3.5 py-2.5 text-xs text-neutral-200">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-white" />
-                <span className="leading-relaxed">{errorText}</span>
+                <div className="min-w-0 space-y-1 leading-relaxed">
+                  <div>{errorDisplay.message}</div>
+                  {(errorDisplay.code || errorDisplay.stage || errorDisplay.projectId) && (
+                    <div className="font-mono text-[10px] text-neutral-400 break-all">
+                      {[
+                        errorDisplay.code ? `code: ${errorDisplay.code}` : null,
+                        errorDisplay.stage ? `stage: ${errorDisplay.stage}` : null,
+                        errorDisplay.projectId ? `project: ${errorDisplay.projectId}` : null,
+                        errorDisplay.upstreamStatus ? `upstream: HTTP ${errorDisplay.upstreamStatus}` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 

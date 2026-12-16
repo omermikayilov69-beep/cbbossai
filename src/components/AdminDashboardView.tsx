@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -63,6 +63,9 @@ export function AdminDashboardView({
   const [allowRegistrations, setAllowRegistrations] = useState(true);
   const [maintenanceMode, setMaintenanceMode] = useState(false);
 
+  const onHealthUpdatedRef = useRef(onHealthUpdated);
+  onHealthUpdatedRef.current = onHealthUpdated;
+
   const hydrateConfigForm = useCallback((cfg: SystemConfigPublic) => {
     setAdapter(cfg.adapter);
     setEndpoint(cfg.endpoint);
@@ -94,7 +97,7 @@ export function AdminDashboardView({
         setOverview(data);
         setAdapters(adapterData.adapters);
         hydrateConfigForm(data.systemConfig);
-        onHealthUpdated?.(data.engineHealth);
+        onHealthUpdatedRef.current?.(data.engineHealth);
       } catch (err) {
         setFeedback({
           kind: 'err',
@@ -105,7 +108,7 @@ export function AdminDashboardView({
         setRefreshing(false);
       }
     },
-    [hydrateConfigForm, onHealthUpdated]
+    [hydrateConfigForm]
   );
 
   useEffect(() => {

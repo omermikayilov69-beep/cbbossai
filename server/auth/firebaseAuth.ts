@@ -3,13 +3,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { NextFunction, Request, Response } from 'express';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { cert, getApp, getApps, initializeApp, type ServiceAccount } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import type { AuthUserProfile, UserRole } from '../../src/shared/types.ts';
 
 export const SUPER_ADMIN_EMAIL = 'omermikayilov69@gmail.com';
 export const SESSION_COOKIE_NAME = 'cbboss_session';
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
+const ADMIN_APP_NAME = 'cbboss-admin';
 
 export interface FirebaseRuntimeConfig {
   projectId: string;
@@ -20,6 +21,49 @@ export interface FirebaseRuntimeConfig {
   storageBucket: string;
   messagingSenderId: string;
   oAuthClientId: string;
+  configSource: 'env_and_file' | 'file' | 'env';
+}
+
+export interface FirebaseDiagnostics {
+  projectId: string | null;
+  firestoreDatabaseId: string | null;
+  configSource: string;
+  hasServiceAccountEnv: boolean;
+  serviceAccountProjectMatch: boolean | null;
+}
+
+export class AuthVerificationError extends Error {
+  readonly code: string;
+  readonly stage:
+    | 'request_validation'
+    | 'config_resolution'
+    | 'token_verification'
+    | 'account_access'
+    | 'firestore_sync';
+  readonly httpStatus: number;
+  readonly upstreamStatus?: number;
+
+  constructor(
+    message: string,
+    options: {
+      code: string;
+      stage:
+        | 'request_validation'
+        | 'config_resolution'
+        | 'token_verification'
+        | 'account_access'
+        | 'firestore_sync';
+      httpStatus?: number;
+      upstreamStatus?: number;
+    }
+  ) {
+    super(message);
+    this.name = 'AuthVerificationError';
+    this.code = options.code;
+    this.stage = options.stage;
+    this.httpStatus = options.httpStatus ?? 401;
+    this.upstreamStatus = options.upstreamStatus;
+  }
 }
 
 export interface VerifiedSessionUser {
@@ -45,6 +89,7 @@ declare global {
 
 let cachedConfig: FirebaseRuntimeConfig | null = null;
 let fallbackSessionSecret: string | null = null;
+let parsedServiceAccount: { account: ServiceAccount; projectId?: string } | null | undefined;
 
 function findFirebaseConfigPath(): string | null {
   const moduleDir = path.dirname(fileURLToPath(import.meta.url));
@@ -61,14 +106,57 @@ function findFirebaseConfigPath(): string | null {
   return null;
 }
 
+function getOptionalServiceAccount(): { account: ServiceAccount; projectId?: string } | null {
+  if (parsedServiceAccount !== undefined) return parsedServiceAccount;
+  const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
+  if (!rawJson) {
+    parsedServiceAccount = null;
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(rawJson) as ServiceAccount & { project_id?: string };
+    const projectId =
+      typeof parsed.projectId === 'string'
+        ? parsed.projectId
+        : typeof parsed.project_id === 'string'
+          ? parsed.project_id
+          : undefined;
+    parsedServiceAccount = { account: parsed, projectId };
+    return parsedServiceAccount;
+  } catch {
+    throw new AuthVerificationError(
+      'Server FIREBASE_SERVICE_ACCOUNT_JSON environment variable is not valid JSON.',
+      {
+        code: 'config/invalid-service-account-json',
+        stage: 'config_resolution',
+        httpStatus: 500,
+      }
+    );
+  }
+}
+
 export function getFirebaseRuntimeConfig(): FirebaseRuntimeConfig {
   if (cachedConfig) return cachedConfig;
   const configPath = findFirebaseConfigPath();
   let raw: Partial<FirebaseRuntimeConfig> = {};
   if (configPath) {
-    raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Partial<FirebaseRuntimeConfig>;
+    try {
+      raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Partial<FirebaseRuntimeConfig>;
+    } catch {
+      throw new AuthVerificationError(
+        'Failed to parse firebase-applet-config.json on the server.',
+        {
+          code: 'config/invalid-firebase-config',
+          stage: 'config_resolution',
+          httpStatus: 500,
+        }
+      );
+    }
   }
-  const projectId = (process.env.FIREBASE_PROJECT_ID || raw.projectId || '').trim();
+
+  const envProjectId = (process.env.FIREBASE_PROJECT_ID || '').trim();
+  const fileProjectId = (raw.projectId || '').trim();
+  const projectId = envProjectId || fileProjectId;
   const firestoreDatabaseId = (
     process.env.FIREBASE_FIRESTORE_DB_ID ||
     raw.firestoreDatabaseId ||
@@ -76,8 +164,18 @@ export function getFirebaseRuntimeConfig(): FirebaseRuntimeConfig {
   ).trim();
 
   if (!projectId || projectId === 'remixed-project-id') {
-    throw new Error('Firebase project configuration is missing or not provisioned.');
+    throw new AuthVerificationError(
+      'Firebase project configuration is missing or not provisioned.',
+      {
+        code: 'config/missing-project-id',
+        stage: 'config_resolution',
+        httpStatus: 500,
+      }
+    );
   }
+
+  const configSource =
+    envProjectId && configPath ? 'env_and_file' : configPath ? 'file' : 'env';
 
   cachedConfig = {
     projectId,
@@ -88,13 +186,64 @@ export function getFirebaseRuntimeConfig(): FirebaseRuntimeConfig {
     storageBucket: raw.storageBucket || '',
     messagingSenderId: raw.messagingSenderId || '',
     oAuthClientId: raw.oAuthClientId || '',
+    configSource,
   };
   return cachedConfig;
 }
 
+export function getFirebaseDiagnostics(): FirebaseDiagnostics {
+  let cfg: FirebaseRuntimeConfig | null = null;
+  try {
+    cfg = getFirebaseRuntimeConfig();
+  } catch {
+    cfg = null;
+  }
+
+  let svc: { account: ServiceAccount; projectId?: string } | null = null;
+  try {
+    svc = getOptionalServiceAccount();
+  } catch {
+    svc = null;
+  }
+
+  return {
+    projectId: cfg?.projectId ?? null,
+    firestoreDatabaseId: cfg?.firestoreDatabaseId ?? null,
+    configSource: cfg?.configSource ?? 'missing',
+    hasServiceAccountEnv: Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim()),
+    serviceAccountProjectMatch:
+      svc && cfg ? (svc.projectId ? svc.projectId === cfg.projectId : null) : null,
+  };
+}
+
 function getFirebaseAdminAuth() {
   const { projectId } = getFirebaseRuntimeConfig();
-  const app = getApps().length ? getApp() : initializeApp({ projectId });
+  const existing = getApps().find((a) => a.name === ADMIN_APP_NAME);
+  if (existing) {
+    if (existing.options.projectId === projectId) {
+      return getAuth(existing);
+    }
+  }
+
+  const svc = getOptionalServiceAccount();
+  if (svc) {
+    if (svc.projectId && svc.projectId !== projectId) {
+      throw new AuthVerificationError(
+        `Firebase service account project (${svc.projectId}) does not match configured project (${projectId}).`,
+        {
+          code: 'config/project-id-mismatch',
+          stage: 'config_resolution',
+          httpStatus: 500,
+        }
+      );
+    }
+    const app = existing
+      ? getApp(ADMIN_APP_NAME)
+      : initializeApp({ credential: cert(svc.account), projectId }, ADMIN_APP_NAME);
+    return getAuth(app);
+  }
+
+  const app = existing ?? initializeApp({ projectId }, ADMIN_APP_NAME);
   return getAuth(app);
 }
 
@@ -236,24 +385,55 @@ export interface VerifiedFirebaseToken {
 export async function verifyGoogleFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseToken> {
   const trimmed = idToken.trim();
   if (!trimmed || trimmed.length > 8192) {
-    throw new Error('Missing or invalid Firebase ID token.');
+    throw new AuthVerificationError('Missing or invalid Firebase ID token.', {
+      code: 'auth/invalid-id-token',
+      stage: 'token_verification',
+      httpStatus: 401,
+    });
   }
+
   const auth = getFirebaseAdminAuth();
-  const decoded = await auth.verifyIdToken(trimmed);
+  let decoded;
+  try {
+    decoded = await auth.verifyIdToken(trimmed);
+  } catch (err) {
+    const firebaseCode =
+      err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+        ? (err as { code: string }).code
+        : 'auth/verification-failed';
+    const rawMsg = err instanceof Error ? err.message : 'Firebase ID token verification failed.';
+    const safeMsg = rawMsg.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]').slice(0, 320);
+    throw new AuthVerificationError(safeMsg, {
+      code: firebaseCode,
+      stage: 'token_verification',
+      httpStatus: 401,
+    });
+  }
 
   const email = normalizeEmail(decoded.email);
   if (!email) {
-    throw new Error('Google account did not provide an email address.');
+    throw new AuthVerificationError('Google account did not provide an email address.', {
+      code: 'auth/missing-email',
+      stage: 'token_verification',
+      httpStatus: 401,
+    });
   }
   if (decoded.email_verified !== true) {
-    throw new Error('Google email address must be verified.');
+    throw new AuthVerificationError('Google email address must be verified.', {
+      code: 'auth/email-unverified',
+      stage: 'token_verification',
+      httpStatus: 403,
+    });
   }
 
   return {
     uid: decoded.uid,
     email,
     emailVerified: true,
-    displayName: typeof decoded.name === 'string' && decoded.name.trim() ? decoded.name.trim().slice(0, 120) : email.split('@')[0],
+    displayName:
+      typeof decoded.name === 'string' && decoded.name.trim()
+        ? decoded.name.trim().slice(0, 120)
+        : email.split('@')[0],
     photoURL: typeof decoded.picture === 'string' ? decoded.picture.slice(0, 500) : '',
     idToken: trimmed,
   };
@@ -293,7 +473,10 @@ export function createAuthMiddlewares(deps: {
   const authenticate = async (req: Request, res: Response, next: NextFunction) => {
     try {
       if (!validateMutationOrigin(req)) {
-        res.status(403).json({ error: 'Cross-origin mutation blocked.' });
+        res.status(403).json({
+          error: 'Cross-origin mutation blocked.',
+          code: 'auth/csrf-blocked',
+        });
         return;
       }
 
@@ -342,20 +525,42 @@ export function createAuthMiddlewares(deps: {
         }
       }
 
-      res.status(401).json({ error: 'Authentication required. Sign in with Google to continue.' });
+      res.status(401).json({
+        error: 'Authentication required. Sign in with Google to continue.',
+        code: 'auth/unauthenticated',
+      });
     } catch (err) {
+      if (err instanceof AuthVerificationError) {
+        res.status(err.httpStatus).json({
+          error: err.message,
+          code: err.code,
+          stage: err.stage,
+          diagnostics: getFirebaseDiagnostics(),
+        });
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Invalid or expired authentication session.';
-      res.status(401).json({ error: msg });
+      res.status(401).json({
+        error: msg,
+        code: 'auth/verification-failed',
+        diagnostics: getFirebaseDiagnostics(),
+      });
     }
   };
 
   const requireVerifiedToken = (req: Request, res: Response, next: NextFunction) => {
     if (!req.authUser?.idToken) {
-      res.status(401).json({ error: 'Verified Google session token required. Please refresh or sign in again.' });
+      res.status(401).json({
+        error: 'Verified Google session token required. Please refresh or sign in again.',
+        code: 'auth/token-required',
+      });
       return;
     }
     if (req.authUser.banned) {
-      res.status(403).json({ error: 'Your account has been suspended by an administrator.' });
+      res.status(403).json({
+        error: 'Your account has been suspended by an administrator.',
+        code: 'auth/account-suspended',
+      });
       return;
     }
     next();
@@ -363,15 +568,15 @@ export function createAuthMiddlewares(deps: {
 
   const requireAdmin = (req: Request, res: Response, next: NextFunction) => {
     if (!req.authUser || !req.authUser.idToken) {
-      res.status(401).json({ error: 'Authentication required.' });
+      res.status(401).json({ error: 'Authentication required.', code: 'auth/unauthenticated' });
       return;
     }
     if (req.authUser.banned) {
-      res.status(403).json({ error: 'Your account has been suspended.' });
+      res.status(403).json({ error: 'Your account has been suspended.', code: 'auth/account-suspended' });
       return;
     }
     if (!req.authUser.isSuperAdmin && req.authUser.role !== 'admin') {
-      res.status(403).json({ error: 'Administrator privileges required.' });
+      res.status(403).json({ error: 'Administrator privileges required.', code: 'auth/forbidden' });
       return;
     }
     next();
@@ -379,11 +584,11 @@ export function createAuthMiddlewares(deps: {
 
   const requireSuperAdmin = (req: Request, res: Response, next: NextFunction) => {
     if (!req.authUser || !req.authUser.idToken) {
-      res.status(401).json({ error: 'Authentication required.' });
+      res.status(401).json({ error: 'Authentication required.', code: 'auth/unauthenticated' });
       return;
     }
     if (!req.authUser.isSuperAdmin || !isSuperAdminEmail(req.authUser.email)) {
-      res.status(403).json({ error: 'Only the Super Admin can perform this action.' });
+      res.status(403).json({ error: 'Only the Super Admin can perform this action.', code: 'auth/forbidden' });
       return;
     }
     next();
