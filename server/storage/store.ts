@@ -86,7 +86,7 @@ function defaultEngineConfig(): EngineConfigStored {
   if (!modelName) {
     modelName =
       adapter === 'openrouter_free'
-        ? 'meta/muse-ember-1.1:free'
+        ? 'nvidia/nemotron-3.5-lightning:free'
         : adapter === 'groq_free'
           ? 'qwen/qwen3-32b'
           : adapter === 'huggingface'
@@ -366,10 +366,15 @@ export class JsonFileStorage implements StorageAdapter {
     }
     const rawPrompt = typeof raw.systemPrompt === 'string' ? raw.systemPrompt.trim() : '';
     const needsPromptUpgrade = !rawPrompt || LEGACY_DEFAULT_SYSTEM_PROMPTS.has(rawPrompt);
+    const resolvedAdapter = VALID_ADAPTERS.has(raw.adapter) ? raw.adapter : defaults.adapter;
+    const rawModelName = typeof raw.modelName === 'string' ? raw.modelName.trim() : defaults.modelName;
+    const needsModelUpgrade =
+      resolvedAdapter === 'openrouter_free' && rawModelName === 'meta/muse-ember-1.1:free';
+
     const resolved: EngineConfigStored = {
-      adapter: VALID_ADAPTERS.has(raw.adapter) ? raw.adapter : defaults.adapter,
+      adapter: resolvedAdapter,
       endpoint: typeof raw.endpoint === 'string' ? raw.endpoint : defaults.endpoint,
-      modelName: typeof raw.modelName === 'string' ? raw.modelName : defaults.modelName,
+      modelName: needsModelUpgrade ? 'nvidia/nemotron-3.5-lightning:free' : rawModelName,
       systemPrompt: needsPromptUpgrade ? DEFAULT_SYSTEM_PROMPT : rawPrompt,
       maxContextTokens: typeof raw.maxContextTokens === 'number' ? raw.maxContextTokens : defaults.maxContextTokens,
       ragEnabledByDefault: typeof raw.ragEnabledByDefault === 'boolean' ? raw.ragEnabledByDefault : true,
@@ -379,7 +384,7 @@ export class JsonFileStorage implements StorageAdapter {
       autoRepairPass: typeof raw.autoRepairPass === 'boolean' ? raw.autoRepairPass : true,
       updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : defaults.updatedAt,
     };
-    if (needsPromptUpgrade) {
+    if (needsPromptUpgrade || needsModelUpgrade) {
       this.saveEngineConfig(resolved);
     }
     return resolved;

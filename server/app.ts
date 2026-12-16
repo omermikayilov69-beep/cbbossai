@@ -169,6 +169,22 @@ export function createApiApp(): express.Express {
   const jsonMiddleware = express.json({ limit: '5mb' });
   app.use((req, res, next) => {
     if (req.readableEnded && req.body !== undefined) {
+      if (typeof req.body === 'string') {
+        try {
+          req.body = req.body.trim() ? JSON.parse(req.body) : {};
+        } catch {
+          res.status(400).json({ error: 'Invalid JSON request body.' });
+          return;
+        }
+      } else if (Buffer.isBuffer(req.body)) {
+        try {
+          const raw = req.body.toString('utf8').trim();
+          req.body = raw ? JSON.parse(raw) : {};
+        } catch {
+          res.status(400).json({ error: 'Invalid JSON request body.' });
+          return;
+        }
+      }
       next();
       return;
     }
@@ -287,22 +303,53 @@ export function createApiApp(): express.Express {
       })
       .safeParse(req.body ?? {});
 
+    if (!override.success) {
+      res.status(400).json({
+        error: override.error.issues[0]?.message || 'Invalid health check request payload.',
+      });
+      return;
+    }
+
     const candidate = {
       ...stored,
-      ...(override.success && override.data.adapter ? { adapter: override.data.adapter } : {}),
-      ...(override.success && typeof override.data.endpoint === 'string'
+      ...(override.data.adapter ? { adapter: override.data.adapter } : {}),
+      ...(typeof override.data.endpoint === 'string'
         ? { endpoint: override.data.endpoint }
         : {}),
-      ...(override.success && typeof override.data.modelName === 'string'
+      ...(typeof override.data.modelName === 'string'
         ? { modelName: override.data.modelName }
         : {}),
     };
 
-    const adapter = getModelAdapter(candidate.adapter);
-    const result = await adapter.healthCheck(candidate, {
-      force: Boolean(override.success && override.data.force),
-    });
-    res.json(result);
+    try {
+      const adapter = getModelAdapter(candidate.adapter);
+      const result = await adapter.healthCheck(candidate, {
+        force: Boolean(override.data.force),
+      });
+      res.json(result);
+    } catch (err) {
+      const spec = getAdapterSecretSpec(candidate.adapter);
+      const detail = err instanceof Error ? err.message : 'Unexpected health probe error.';
+      res.status(500).json({
+        configured: candidate.adapter !== 'unconfigured',
+        connected: false,
+        endpointReachable: false,
+        hasApiKey: Boolean(resolveAdapterApiKey(candidate.adapter)),
+        requiresApiKey: spec.requiresApiKey,
+        envVarName: spec.envVarName,
+        adapter: candidate.adapter,
+        endpoint: candidate.endpoint,
+        modelName: candidate.modelName,
+        latencyMs: null,
+        availableModels: [],
+        message: detail,
+        checkedAt: new Date().toISOString(),
+      });
+    }
+  });
+
+  app.all('/api/engine/health', (_req, res) => {
+    res.status(405).json({ error: 'Method not allowed. Use POST /api/engine/health.' });
   });
 
   // ---------------------------------------------------------------------------
@@ -1451,6 +1498,34 @@ export function createApiApp(): express.Express {
     res.json({ added, total: existing.length });
   });
 
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      if (err instanceof SyntaxError && 'body' in (err as object)) {
+        res.status(400).json({ error: 'Invalid JSON request body.' });
+        return;
+      }
+      if (req.path.startsWith('/api')) {
+        const message = err instanceof Error ? err.message : 'Internal server error.';
+        res.status(500).json({ error: message });
+        return;
+      }
+      next(err);
+    }
+  );
 
   return app;
 }

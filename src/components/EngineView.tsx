@@ -305,7 +305,7 @@ export function EngineView({
                 value={modelName}
                 onChange={(e) => setModelName(e.target.value)}
                 disabled={adapter === 'unconfigured'}
-                placeholder="meta/muse-ember-1.1:free"
+                placeholder="nvidia/nemotron-3.5-lightning:free"
                 className="w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 font-mono text-xs text-white placeholder:text-neutral-600 focus:border-white/40 focus:outline-none disabled:opacity-40"
               />
               {adapter === 'openrouter_free' && (
@@ -592,7 +592,7 @@ export function EngineView({
             </div>
             <pre className="mt-2 overflow-x-auto font-mono text-xs leading-relaxed text-neutral-300">
 {`# Add a genuinely free provider key in Settings > Secrets (or .env):
-OPENROUTER_API_KEY=sk-or-v1-...  # Primary (:free only): meta/muse-ember-1.1:free
+OPENROUTER_API_KEY=sk-or-v1-...  # Primary (:free only): nvidia/nemotron-3.5-lightning:free
 GROQ_API_KEY=gsk_...             # Ultra-fast free tier: qwen/qwen3-32b on api.groq.com
 HF_TOKEN=hf_...                  # Optional Hugging Face Router`}
             </pre>

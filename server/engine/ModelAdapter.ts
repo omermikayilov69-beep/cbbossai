@@ -543,7 +543,7 @@ class OpenAICompatAdapter implements ModelAdapter {
             stream: false,
           }),
         },
-        Math.min(config.timeoutMs, 12000)
+        Math.min(config.timeoutMs, 9000)
       );
       const latencyMs = Date.now() - started;
 
@@ -615,7 +615,7 @@ class OpenAICompatAdapter implements ModelAdapter {
       const res = await fetchWithTimeout(
         modelsUrl,
         { method: 'GET', headers: buildHeaders(config, this.extraHeaders) },
-        Math.min(config.timeoutMs, 10000)
+        Math.min(config.timeoutMs, 7000)
       );
       const latencyMs = Date.now() - started;
 
@@ -635,7 +635,7 @@ class OpenAICompatAdapter implements ModelAdapter {
           availableModels: this.recommendedModels,
           message: hasApiKey
             ? `${this.label} rejected ${spec.envVarName} (HTTP ${res.status}). Check that your free token is valid and has inference permissions.`
-            : `${this.label} endpoint is online (${latencyMs} ms), awaiting free ${spec.envVarName} secret in Settings > Secrets.`,
+            : `${this.label} endpoint is online (${latencyMs} ms). Add your free ${spec.envVarName} in Vercel Environment Variables or Settings > Secrets.`,
           checkedAt: new Date().toISOString(),
         };
       }
@@ -742,9 +742,11 @@ class OpenAICompatAdapter implements ModelAdapter {
         };
       }
 
+      const isReady = ready && Boolean(config.modelName.trim());
+
       return {
         configured: true,
-        connected: ready,
+        connected: isReady,
         endpointReachable: true,
         hasApiKey,
         requiresApiKey: spec.requiresApiKey,
@@ -754,11 +756,13 @@ class OpenAICompatAdapter implements ModelAdapter {
         modelName: config.modelName,
         latencyMs,
         availableModels,
-        message: ready
-          ? modelFound
-            ? `Connected to ${this.label} · ${config.modelName} is live (${latencyMs} ms).`
-            : `Connected to ${this.label}, but "${config.modelName}" was not listed in the live catalog. Pick a live model below.`
-          : `${this.label} is online (${latencyMs} ms)${modelFound ? ` — ${config.modelName} is listed` : ''}. Add your free ${spec.envVarName} in Settings > Secrets to start generating responses.`,
+        message: !config.modelName.trim()
+          ? `${this.label} is online (${latencyMs} ms), but no model identifier is selected.`
+          : ready
+            ? modelFound
+              ? `Connected to ${this.label} · ${config.modelName} is live (${latencyMs} ms).`
+              : `Connected to ${this.label}, but "${config.modelName}" was not listed in the live catalog. Pick a live model below.`
+            : `${this.label} is online (${latencyMs} ms)${modelFound ? ` — ${config.modelName} is listed` : ''}. Add your free ${spec.envVarName} in Vercel Environment Variables or Settings > Secrets to start generating responses.`,
         checkedAt: new Date().toISOString(),
       };
     } catch (err) {
@@ -1219,12 +1223,12 @@ class CustomCbbossAdapter implements ModelAdapter {
 
 // Verified live open-source coding models
 const OPENROUTER_FREE_CODING_MODELS = [
-  'meta/muse-ember-1.1:free',
   'nvidia/nemotron-3.5-lightning:free',
-  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
-  'openrouter/free',
   'nvidia/nemotron-3.5-super-vl:free',
-  'google/gemma-4-31b-it:free',
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
+  'nvidia/nemotron-3-ultra-550b-a55b:free',
+  'recursive/flint-v1.1:free',
+  'openrouter/free',
 ];
 
 const GROQ_FREE_CODING_MODELS = [
@@ -1281,11 +1285,11 @@ export function listAdapterMetadata() {
       envVarName: 'OPENROUTER_API_KEY',
       tokenUrl: 'https://openrouter.ai/keys',
       defaultEndpoint: 'https://openrouter.ai/api/v1',
-      defaultModel: 'meta/muse-ember-1.1:free',
+      defaultModel: 'nvidia/nemotron-3.5-lightning:free',
       recommendedModels: OPENROUTER_FREE_CODING_MODELS,
       protocol: 'Strict :free Tier Only (/v1/chat/completions)',
       description:
-        'Zero-cost `:free` open-weight models (Muse Ember 1.1 default for fast ~15s coding, Nemotron 3.5 Lightning, Gemma 4, or openrouter/free). Paid models are strictly blocked.',
+        'Zero-cost `:free` open-weight models (Nemotron 3.5 Lightning default for fast live coding, Nemotron 3.5 Super, Nemotron 3 Nano, or openrouter/free). Paid models are strictly blocked.',
     },
     {
       kind: 'groq_free' as AdapterKind,
