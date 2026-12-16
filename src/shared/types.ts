@@ -318,3 +318,56 @@ export interface JsonlValidationResult {
   validSamples: number;
   issues: JsonlValidationIssue[];
 }
+
+export type UserRole = 'super_admin' | 'admin' | 'user';
+
+export interface AuthUserProfile {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL: string;
+  role: UserRole;
+  banned: boolean;
+  requestCount: number;
+  isSuperAdmin: boolean;
+  createdAt: string;
+  updatedAt: string;
+  lastActiveAt: string;
+}
+
+export interface SecuritySettings {
+  rateLimitPerMinute: number;
+  allowRegistrations: boolean;
+  maintenanceMode: boolean;
+}
+
+export interface SystemConfigPublic extends EngineConfigPublic, SecuritySettings {
+  updatedBy?: string;
+}
+
+export interface AiUsageLogEntry {
+  id: string;
+  userId: string;
+  userEmail: string;
+  adapter: string;
+  modelName: string;
+  mode: AssistantMode;
+  success: boolean;
+  latencyMs: number;
+  createdAt: string;
+}
+
+export interface AdminOverviewResponse {
+  stats: {
+    totalUsers: number;
+    activeUsers: number;
+    bannedUsers: number;
+    totalAiRequests: number;
+    requestsLast24h: number;
+  };
+  users: AuthUserProfile[];
+  recentUsage: AiUsageLogEntry[];
+  systemConfig: SystemConfigPublic;
+  engineHealth: EngineHealthResult;
+}
+

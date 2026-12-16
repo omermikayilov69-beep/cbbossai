@@ -1,0 +1,327 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user account, RBAC role, suspension state, and AI usage counter.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "role": {
+          "type": "string",
+          "enum": ["super_admin", "admin", "user"]
+        },
+        "banned": {
+          "type": "boolean"
+        },
+        "requestCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastActiveAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "photoURL",
+        "role",
+        "banned",
+        "requestCount",
+        "createdAt",
+        "updatedAt",
+        "lastActiveAt"
+      ]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Private chat thread owned by a single authenticated user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["general", "coding", "roblox"]
+        },
+        "ragEnabled": {
+          "type": "boolean"
+        },
+        "messageCount": {
+          "type": "integer"
+        },
+        "lastMessagePreview": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "mode",
+        "ragEnabled",
+        "messageCount",
+        "lastMessagePreview",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Message stored inside a user's private conversation subcollection.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant", "system_notice"]
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 120000
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["general", "coding", "roblox"]
+        },
+        "adapter": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "modelName": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "noticeCode": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "role", "content", "createdAt"]
+    },
+    "SystemConfig": {
+      "title": "SystemConfig",
+      "description": "Global active AI model configuration and server security controls managed exclusively by the Super Admin.",
+      "type": "object",
+      "properties": {
+        "adapter": {
+          "type": "string",
+          "enum": [
+            "unconfigured",
+            "huggingface",
+            "openrouter_free",
+            "groq_free",
+            "ollama",
+            "llamacpp",
+            "vllm",
+            "tgi",
+            "custom"
+          ]
+        },
+        "endpoint": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "modelName": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "systemPrompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 6000
+        },
+        "maxContextTokens": {
+          "type": "integer"
+        },
+        "ragEnabledByDefault": {
+          "type": "boolean"
+        },
+        "ragTopK": {
+          "type": "integer"
+        },
+        "timeoutMs": {
+          "type": "integer"
+        },
+        "autoVerifyCode": {
+          "type": "boolean"
+        },
+        "autoRepairPass": {
+          "type": "boolean"
+        },
+        "rateLimitPerMinute": {
+          "type": "integer"
+        },
+        "allowRegistrations": {
+          "type": "boolean"
+        },
+        "maintenanceMode": {
+          "type": "boolean"
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "adapter",
+        "endpoint",
+        "modelName",
+        "systemPrompt",
+        "maxContextTokens",
+        "ragEnabledByDefault",
+        "ragTopK",
+        "timeoutMs",
+        "autoVerifyCode",
+        "autoRepairPass",
+        "rateLimitPerMinute",
+        "allowRegistrations",
+        "maintenanceMode",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    "AiUsageLog": {
+      "title": "AiUsageLog",
+      "description": "Immutable AI inference usage event for Admin Dashboard analytics.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "adapter": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "modelName": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["general", "coding", "roblox"]
+        },
+        "success": {
+          "type": "boolean"
+        },
+        "latencyMs": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "userEmail",
+        "adapter",
+        "modelName",
+        "mode",
+        "success",
+        "latencyMs",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profiles, RBAC roles, suspension status, and AI request counts."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "User-owned conversation headers."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Messages belonging to a user-owned conversation."
+    },
+    "/systemConfig/{configId}": {
+      "schema": { "$ref": "#/entities/SystemConfig" },
+      "description": "Global non-secret AI model and security configuration."
+    },
+    "/usageLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AiUsageLog" },
+      "description": "Immutable AI usage log entries for Super Admin and Admin telemetry."
+    }
+  }
+}

@@ -41,17 +41,46 @@ import {
   validateJsonlText,
 } from './training/pipeline.ts';
 import type {
+  AdminOverviewResponse,
   AssistantMode,
+  AuthUserProfile,
   ChatMessage,
-  Conversation,
-  ConversationSummary,
+  EngineConfigStored,
   KnowledgeDocument,
   KnowledgeDomain,
   MessageAttachment,
   MessageCodeVerification,
+  SecuritySettings,
+  SystemConfigPublic,
   TrainingSample,
   WorkspaceFile,
 } from '../src/shared/types.ts';
+import {
+  clearSessionCookie,
+  createAuthMiddlewares,
+  isSuperAdminEmail,
+  setSessionCookie,
+  signSessionCookieValue,
+  verifyGoogleFirebaseIdToken,
+} from './auth/firebaseAuth.ts';
+import { checkUserRateLimit } from './auth/rateLimit.ts';
+import {
+  appendConversationMessageInFirestore,
+  createUserConversationInFirestore,
+  deleteConversationMessagesFromFirestore,
+  deleteUserConversationFromFirestore,
+  getSystemConfigFromFirestore,
+  getUserConversationFromFirestore,
+  getUserProfileDoc,
+  listAllUsersFromFirestore,
+  listRecentUsageLogsFromFirestore,
+  listUserConversationsFromFirestore,
+  recordAiUsageInFirestore,
+  saveSystemConfigToFirestore,
+  syncUserProfileOnLogin,
+  updateUserAccessInFirestore,
+  updateUserConversationInFirestore,
+} from './storage/firestoreRest.ts';
 
 dotenv.config();
 
@@ -111,19 +140,11 @@ const ADAPTER_ENUM = z.enum([
   'custom',
 ]);
 
-function summarizeConversation(c: Conversation): ConversationSummary {
-  const lastMsg = [...c.messages].reverse().find((m) => m.content.trim().length > 0);
-  return {
-    id: c.id,
-    title: c.title,
-    mode: c.mode,
-    ragEnabled: c.ragEnabled,
-    messageCount: c.messages.length,
-    lastMessagePreview: lastMsg ? lastMsg.content.replace(/\s+/g, ' ').slice(0, 96) : 'Empty thread',
-    createdAt: c.createdAt,
-    updatedAt: c.updatedAt,
-  };
-}
+const DEFAULT_SECURITY_SETTINGS: SecuritySettings = {
+  rateLimitPerMinute: 20,
+  allowRegistrations: true,
+  maintenanceMode: false,
+};
 
 function buildModeSystemInstruction(basePrompt: string, mode: AssistantMode): string {
   const deliveryRules = [
@@ -198,21 +219,175 @@ export function createApiApp(): express.Express {
     next();
   });
 
+  const { authenticate, requireVerifiedToken, requireAdmin, requireSuperAdmin } =
+    createAuthMiddlewares({
+      resolveUserProfile: async (idToken, uid, _email) => {
+        try {
+          return await getUserProfileDoc(idToken, uid);
+        } catch {
+          return null;
+        }
+      },
+    });
+
+  async function resolveSystemConfig(idToken?: string): Promise<{
+    engine: EngineConfigStored;
+    security: SecuritySettings;
+    updatedBy?: string;
+  }> {
+    const localEngine = storage.getEngineConfig();
+    if (!idToken) {
+      return { engine: localEngine, security: { ...DEFAULT_SECURITY_SETTINGS } };
+    }
+    try {
+      const remote = await getSystemConfigFromFirestore(idToken);
+      if (!remote) {
+        return { engine: localEngine, security: { ...DEFAULT_SECURITY_SETTINGS } };
+      }
+      return {
+        engine: {
+          adapter: remote.adapter,
+          endpoint: remote.endpoint,
+          modelName: remote.modelName,
+          systemPrompt: remote.systemPrompt || localEngine.systemPrompt,
+          maxContextTokens: remote.maxContextTokens,
+          ragEnabledByDefault: remote.ragEnabledByDefault,
+          ragTopK: remote.ragTopK,
+          timeoutMs: remote.timeoutMs,
+          autoVerifyCode: remote.autoVerifyCode,
+          autoRepairPass: remote.autoRepairPass,
+          updatedAt: remote.updatedAt,
+        },
+        security: {
+          rateLimitPerMinute: remote.rateLimitPerMinute,
+          allowRegistrations: remote.allowRegistrations,
+          maintenanceMode: remote.maintenanceMode,
+        },
+        updatedBy: remote.updatedBy,
+      };
+    } catch {
+      return { engine: localEngine, security: { ...DEFAULT_SECURITY_SETTINGS } };
+    }
+  }
+
+  function toSystemConfigPublic(
+    engine: EngineConfigStored,
+    security: SecuritySettings,
+    updatedBy?: string
+  ): SystemConfigPublic {
+    return {
+      ...toPublicEngineConfig(engine),
+      ...security,
+      updatedBy,
+    };
+  }
+
   // ---------------------------------------------------------------------------
-  // System & Overview
+  // Authentication & Session Endpoints (Google Sign-In via Firebase Auth)
   // ---------------------------------------------------------------------------
-  app.get('/api/status', (_req, res) => {
-    const config = storage.getEngineConfig();
+  app.get('/api/auth/config', (_req, res) => {
+    res.json({
+      brand: 'CBBOSS AI',
+      authRequired: true,
+      provider: 'google',
+    });
+  });
+
+  app.post('/api/auth/session', async (req, res) => {
+    const parsed = z
+      .object({ idToken: z.string().min(10).max(8192) })
+      .safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Valid Google session token is required.' });
+      return;
+    }
+
+    try {
+      const verified = await verifyGoogleFirebaseIdToken(parsed.data.idToken);
+      const { engine, security } = await resolveSystemConfig(verified.idToken);
+
+      const profile = await syncUserProfileOnLogin(verified, security.allowRegistrations);
+      if (profile.banned && !isSuperAdminEmail(profile.email)) {
+        clearSessionCookie(req, res);
+        res.status(403).json({
+          error: 'Your account has been suspended by an administrator.',
+          banned: true,
+        });
+        return;
+      }
+
+      // Auto-seed global system config on Super Admin login if missing in Firestore
+      if (isSuperAdminEmail(verified.email)) {
+        const remote = await getSystemConfigFromFirestore(verified.idToken).catch(() => null);
+        if (!remote) {
+          await saveSystemConfigToFirestore(verified.idToken, verified.uid, {
+            ...engine,
+            ...security,
+          }).catch(() => {});
+        }
+      }
+
+      const cookieValue = signSessionCookieValue({
+        uid: profile.uid,
+        email: profile.email,
+        displayName: profile.displayName,
+        photoURL: profile.photoURL,
+      });
+      setSessionCookie(req, res, cookieValue);
+      res.json({ user: profile });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google authentication verification failed.';
+      const status = /disabled|suspended/i.test(msg) ? 403 : 401;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.get('/api/auth/me', authenticate, requireVerifiedToken, async (req, res) => {
+    try {
+      const user =
+        req.authUser!.profile ||
+        (await getUserProfileDoc(req.authUser!.idToken!, req.authUser!.uid));
+      if (!user) {
+        res.status(404).json({ error: 'User profile not initialized.' });
+        return;
+      }
+      if (user.banned && !isSuperAdminEmail(user.email)) {
+        res.status(403).json({ error: 'Your account has been suspended by an administrator.', banned: true });
+        return;
+      }
+      res.json({ user });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load user profile.',
+      });
+    }
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  });
+
+  // ---------------------------------------------------------------------------
+  // System & Overview (Authenticated Users Only)
+  // ---------------------------------------------------------------------------
+  app.get('/api/status', authenticate, requireVerifiedToken, async (req, res) => {
+    const idToken = req.authUser!.idToken!;
+    const { engine, security, updatedBy } = await resolveSystemConfig(idToken);
     const docs = storage.getKnowledgeDocs();
-    const conversations = storage.getConversations();
     const files = storage.getWorkspaceFiles();
     const samples = storage.getTrainingSamples();
+    const conversations = await listUserConversationsFromFirestore(idToken, req.authUser!.uid).catch(
+      () => []
+    );
 
     res.json({
       brand: 'CBBOSS AI',
       independent: true,
       externalHostedApis: false,
-      engine: toPublicEngineConfig(config),
+      engine: toSystemConfigPublic(engine, security, updatedBy),
+      user: req.authUser!.profile,
       counts: {
         conversations: conversations.length,
         knowledgeDocs: docs.length,
@@ -224,9 +399,9 @@ export function createApiApp(): express.Express {
   });
 
   // ---------------------------------------------------------------------------
-  // Modular Model Engine & Adapter Routes
+  // Modular Model Engine & Adapter Routes (Read: Authenticated | Write: Super Admin)
   // ---------------------------------------------------------------------------
-  app.get('/api/engine/adapters', (_req, res) => {
+  app.get('/api/engine/adapters', authenticate, requireVerifiedToken, (_req, res) => {
     const adapters = listAdapterMetadata().map((item) => ({
       ...item,
       hasApiKey: Boolean(resolveAdapterApiKey(item.kind)),
@@ -234,8 +409,9 @@ export function createApiApp(): express.Express {
     res.json({ adapters });
   });
 
-  app.get('/api/engine/config', (_req, res) => {
-    res.json({ config: toPublicEngineConfig(storage.getEngineConfig()) });
+  app.get('/api/engine/config', authenticate, requireVerifiedToken, async (req, res) => {
+    const { engine, security, updatedBy } = await resolveSystemConfig(req.authUser!.idToken);
+    res.json({ config: toSystemConfigPublic(engine, security, updatedBy) });
   });
 
   const engineConfigSchema = z.object({
@@ -249,9 +425,12 @@ export function createApiApp(): express.Express {
     timeoutMs: z.number().int().min(2000).max(300000),
     autoVerifyCode: z.boolean().optional(),
     autoRepairPass: z.boolean().optional(),
+    rateLimitPerMinute: z.number().int().min(1).max(120).optional(),
+    allowRegistrations: z.boolean().optional(),
+    maintenanceMode: z.boolean().optional(),
   });
 
-  app.put('/api/engine/config', (req, res) => {
+  app.put('/api/engine/config', authenticate, requireSuperAdmin, async (req, res) => {
     const parsed = engineConfigSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid engine config.' });
@@ -271,8 +450,8 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const prev = storage.getEngineConfig();
-    const next = {
+    const { engine: prev, security: prevSec } = await resolveSystemConfig(req.authUser!.idToken);
+    const nextEngine: EngineConfigStored = {
       adapter: input.adapter,
       endpoint: urlCheck.normalized ?? '',
       modelName: input.modelName.trim(),
@@ -287,13 +466,42 @@ export function createApiApp(): express.Express {
         typeof input.autoRepairPass === 'boolean' ? input.autoRepairPass : prev.autoRepairPass,
       updatedAt: new Date().toISOString(),
     };
+    const nextSecurity: SecuritySettings = {
+      rateLimitPerMinute: input.rateLimitPerMinute ?? prevSec.rateLimitPerMinute,
+      allowRegistrations: input.allowRegistrations ?? prevSec.allowRegistrations,
+      maintenanceMode: input.maintenanceMode ?? prevSec.maintenanceMode,
+    };
 
-    storage.saveEngineConfig(next);
-    res.json({ config: toPublicEngineConfig(next) });
+    try {
+      storage.saveEngineConfig(nextEngine);
+    } catch {
+      // Read-only fallback is ignored when Firestore persists global config
+    }
+
+    try {
+      const saved = await saveSystemConfigToFirestore(
+        req.authUser!.idToken!,
+        req.authUser!.uid,
+        { ...nextEngine, ...nextSecurity }
+      );
+      res.json({ config: toSystemConfigPublic(saved, nextSecurity, saved.updatedBy) });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to persist engine config.',
+      });
+    }
   });
 
-  app.post('/api/engine/health', async (req, res) => {
-    const stored = storage.getEngineConfig();
+  app.post('/api/engine/health', authenticate, requireVerifiedToken, async (req, res) => {
+    const { engine: stored, security } = await resolveSystemConfig(req.authUser!.idToken);
+    const rate = checkUserRateLimit(`health:${req.authUser!.uid}`, Math.max(security.rateLimitPerMinute, 30));
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: `Health probe rate limit exceeded. Wait ${rate.retryAfterSec}s.`,
+      });
+      return;
+    }
+
     const override = z
       .object({
         adapter: ADAPTER_ENUM.optional(),
@@ -306,6 +514,18 @@ export function createApiApp(): express.Express {
     if (!override.success) {
       res.status(400).json({
         error: override.error.issues[0]?.message || 'Invalid health check request payload.',
+      });
+      return;
+    }
+
+    const hasCustomProbe =
+      Boolean(override.data.adapter) ||
+      typeof override.data.endpoint === 'string' ||
+      typeof override.data.modelName === 'string';
+
+    if (hasCustomProbe && !req.authUser!.isSuperAdmin) {
+      res.status(403).json({
+        error: 'Only the Super Admin can probe custom models or provider endpoints.',
       });
       return;
     }
@@ -353,17 +573,23 @@ export function createApiApp(): express.Express {
   });
 
   // ---------------------------------------------------------------------------
-  // Persistent Conversation Memory Routes
+  // Persistent Per-User Conversation Memory Routes (Firestore Scoped by UID)
   // ---------------------------------------------------------------------------
-  app.get('/api/conversations', (_req, res) => {
-    const list = storage
-      .getConversations()
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      .map(summarizeConversation);
-    res.json({ conversations: list });
+  app.get('/api/conversations', authenticate, requireVerifiedToken, async (req, res) => {
+    try {
+      const list = await listUserConversationsFromFirestore(
+        req.authUser!.idToken!,
+        req.authUser!.uid
+      );
+      res.json({ conversations: list });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load conversations.',
+      });
+    }
   });
 
-  app.post('/api/conversations', (req, res) => {
+  app.post('/api/conversations', authenticate, requireVerifiedToken, async (req, res) => {
     const parsed = z
       .object({
         title: z.string().max(120).optional(),
@@ -372,37 +598,51 @@ export function createApiApp(): express.Express {
       })
       .safeParse(req.body ?? {});
 
-    const cfg = storage.getEngineConfig();
-    const now = new Date().toISOString();
-    const conv: Conversation = {
-      id: `conv_${crypto.randomUUID().slice(0, 12)}`,
-      title: parsed.success && parsed.data.title?.trim() ? parsed.data.title.trim() : 'New Conversation',
-      mode: parsed.success && parsed.data.mode ? parsed.data.mode : 'general',
-      ragEnabled:
-        parsed.success && typeof parsed.data.ragEnabled === 'boolean'
-          ? parsed.data.ragEnabled
-          : cfg.ragEnabledByDefault,
-      createdAt: now,
-      updatedAt: now,
-      messages: [],
-    };
-
-    const all = storage.getConversations();
-    all.unshift(conv);
-    storage.saveConversations(all);
-    res.status(201).json({ conversation: conv });
-  });
-
-  app.get('/api/conversations/:id', (req, res) => {
-    const conv = storage.getConversations().find((c) => c.id === req.params.id);
-    if (!conv) {
-      res.status(404).json({ error: 'Conversation not found.' });
-      return;
+    try {
+      const { engine } = await resolveSystemConfig(req.authUser!.idToken);
+      const conv = await createUserConversationInFirestore(
+        req.authUser!.idToken!,
+        req.authUser!.uid,
+        {
+          title:
+            parsed.success && parsed.data.title?.trim()
+              ? parsed.data.title.trim()
+              : 'New Conversation',
+          mode: parsed.success && parsed.data.mode ? parsed.data.mode : 'general',
+          ragEnabled:
+            parsed.success && typeof parsed.data.ragEnabled === 'boolean'
+              ? parsed.data.ragEnabled
+              : engine.ragEnabledByDefault,
+        }
+      );
+      res.status(201).json({ conversation: conv });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to create conversation.',
+      });
     }
-    res.json({ conversation: conv });
   });
 
-  app.patch('/api/conversations/:id', (req, res) => {
+  app.get('/api/conversations/:id', authenticate, requireVerifiedToken, async (req, res) => {
+    try {
+      const conv = await getUserConversationFromFirestore(
+        req.authUser!.idToken!,
+        req.authUser!.uid,
+        req.params.id
+      );
+      if (!conv) {
+        res.status(404).json({ error: 'Conversation not found.' });
+        return;
+      }
+      res.json({ conversation: conv });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load conversation.',
+      });
+    }
+  });
+
+  app.patch('/api/conversations/:id', authenticate, requireVerifiedToken, async (req, res) => {
     const parsed = z
       .object({
         title: z.string().min(1).max(120).optional(),
@@ -416,36 +656,55 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const all = storage.getConversations();
-    const idx = all.findIndex((c) => c.id === req.params.id);
-    if (idx === -1) {
-      res.status(404).json({ error: 'Conversation not found.' });
-      return;
-    }
+    try {
+      const existing = await getUserConversationFromFirestore(
+        req.authUser!.idToken!,
+        req.authUser!.uid,
+        req.params.id
+      );
+      if (!existing) {
+        res.status(404).json({ error: 'Conversation not found.' });
+        return;
+      }
 
-    const updated: Conversation = {
-      ...all[idx],
-      ...(parsed.data.title ? { title: parsed.data.title.trim() } : {}),
-      ...(parsed.data.mode ? { mode: parsed.data.mode } : {}),
-      ...(typeof parsed.data.ragEnabled === 'boolean'
-        ? { ragEnabled: parsed.data.ragEnabled }
-        : {}),
-      updatedAt: new Date().toISOString(),
-    };
-    all[idx] = updated;
-    storage.saveConversations(all);
-    res.json({ conversation: updated });
+      await updateUserConversationInFirestore(req.authUser!.idToken!, req.params.id, {
+        ...(parsed.data.title ? { title: parsed.data.title.trim() } : {}),
+        ...(parsed.data.mode ? { mode: parsed.data.mode } : {}),
+        ...(typeof parsed.data.ragEnabled === 'boolean'
+          ? { ragEnabled: parsed.data.ragEnabled }
+          : {}),
+      });
+
+      const updated = await getUserConversationFromFirestore(
+        req.authUser!.idToken!,
+        req.authUser!.uid,
+        req.params.id
+      );
+      res.json({ conversation: updated ?? existing });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to update conversation.',
+      });
+    }
   });
 
-  app.delete('/api/conversations/:id', (req, res) => {
-    const all = storage.getConversations();
-    const next = all.filter((c) => c.id !== req.params.id);
-    if (next.length === all.length) {
-      res.status(404).json({ error: 'Conversation not found.' });
-      return;
+  app.delete('/api/conversations/:id', authenticate, requireVerifiedToken, async (req, res) => {
+    try {
+      const deleted = await deleteUserConversationFromFirestore(
+        req.authUser!.idToken!,
+        req.authUser!.uid,
+        req.params.id
+      );
+      if (!deleted) {
+        res.status(404).json({ error: 'Conversation not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to delete conversation.',
+      });
     }
-    storage.saveConversations(next);
-    res.json({ ok: true });
   });
 
   // ---------------------------------------------------------------------------
@@ -470,7 +729,26 @@ export function createApiApp(): express.Express {
     regenerate: z.boolean().optional(),
   });
 
-  app.post('/api/chat/stream', async (req, res) => {
+  app.post('/api/chat/stream', authenticate, requireVerifiedToken, async (req, res) => {
+    const idToken = req.authUser!.idToken!;
+    const uid = req.authUser!.uid;
+    const { engine: config, security } = await resolveSystemConfig(idToken);
+
+    if (security.maintenanceMode && !req.authUser!.isSuperAdmin) {
+      res.status(503).json({
+        error: 'CBBOSS AI is currently in maintenance mode. Please try again shortly.',
+      });
+      return;
+    }
+
+    const rate = checkUserRateLimit(`chat:${uid}`, security.rateLimitPerMinute);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: `Rate limit exceeded (${rate.limit} requests/min). Please wait ${rate.retryAfterSec}s before sending another prompt.`,
+      });
+      return;
+    }
+
     const parsed = chatStreamSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid chat request.' });
@@ -495,14 +773,12 @@ export function createApiApp(): express.Express {
       }
     }
 
-    const all = storage.getConversations();
-    const convIdx = all.findIndex((c) => c.id === conversationId);
-    if (convIdx === -1) {
+    const conv = await getUserConversationFromFirestore(idToken, uid, conversationId);
+    if (!conv) {
       res.status(404).json({ error: 'Conversation not found.' });
       return;
     }
 
-    const conv = all[convIdx];
     const activeMode: AssistantMode = reqMode ?? conv.mode;
     const activeRag: boolean = typeof reqRag === 'boolean' ? reqRag : conv.ragEnabled;
     conv.mode = activeMode;
@@ -510,23 +786,25 @@ export function createApiApp(): express.Express {
 
     const now = new Date().toISOString();
     let effectivePrompt = message.trim();
-    let effectiveAttachments: MessageAttachment[] = attachments;
 
     if (regenerate) {
-      // Remove trailing assistant / system_notice message before re-running last user turn
+      const removedIds: string[] = [];
       while (
         conv.messages.length > 0 &&
         conv.messages[conv.messages.length - 1].role !== 'user'
       ) {
-        conv.messages.pop();
+        const popped = conv.messages.pop();
+        if (popped) removedIds.push(popped.id);
       }
       const lastUser = conv.messages[conv.messages.length - 1];
       if (!lastUser) {
         res.status(400).json({ error: 'No user message available to regenerate.' });
         return;
       }
+      if (removedIds.length > 0) {
+        await deleteConversationMessagesFromFirestore(idToken, conversationId, removedIds).catch(() => {});
+      }
       effectivePrompt = lastUser.content;
-      effectiveAttachments = lastUser.attachments ?? [];
     } else {
       if (!effectivePrompt && attachments.length === 0) {
         res.status(400).json({ error: 'Message cannot be empty.' });
@@ -541,14 +819,19 @@ export function createApiApp(): express.Express {
         attachments: attachments.length > 0 ? attachments : undefined,
       };
       conv.messages.push(userMsg);
-      if (conv.messages.filter((m) => m.role === 'user').length === 1 && conv.title === 'New Conversation') {
+      if (
+        conv.messages.filter((m) => m.role === 'user').length === 1 &&
+        conv.title === 'New Conversation'
+      ) {
         conv.title = deriveTitle(effectivePrompt || attachments[0]?.name || 'New Conversation');
       }
+      await appendConversationMessageInFirestore(idToken, uid, conversationId, userMsg, {
+        title: conv.title,
+        mode: activeMode,
+        ragEnabled: activeRag,
+        messageCount: conv.messages.length,
+      });
     }
-
-    conv.updatedAt = now;
-    all[convIdx] = conv;
-    storage.saveConversations(all);
 
     // Prepare SSE stream
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -560,8 +843,6 @@ export function createApiApp(): express.Express {
       if (res.writableEnded || res.destroyed) return;
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
-
-    const config = storage.getEngineConfig();
 
     // Run real local RAG retrieval
     const domainFilter: KnowledgeDomain | 'all' =
@@ -611,7 +892,6 @@ export function createApiApp(): express.Express {
       .map((m) => `[${m.role.toUpperCase()}]\n${m.content.slice(0, 800)}${m.content.length > 800 ? '\n...(truncated in preview)' : ''}`)
       .join('\n\n---\n\n');
 
-    // Honest check: if no local model server is configured, do NOT fabricate an AI response!
     const isConfigured =
       config.adapter !== 'unconfigured' &&
       Boolean(config.endpoint.trim()) &&
@@ -623,33 +903,28 @@ export function createApiApp(): express.Express {
         role: 'system_notice',
         noticeCode: 'engine_unconfigured',
         content:
-          'AI engine is not configured yet. Your message was saved to persistent conversation memory' +
+          'AI engine is not configured yet. Your message was saved to your persistent conversation history' +
           (retrievedChunks.length > 0
-            ? ` and ${retrievedChunks.length} relevant knowledge base passage${retrievedChunks.length === 1 ? '' : 's'} were retrieved locally.`
+            ? ` and ${retrievedChunks.length} relevant knowledge base passage${retrievedChunks.length === 1 ? '' : 's'} were retrieved.`
             : '.') +
-          ' Connect a locally hosted open-source model server (Ollama, llama.cpp, vLLM, TGI, or your custom CBBOSS server) in Engine & Models to generate real responses.',
+          ' An administrator must configure a model provider in the Admin Dashboard.',
         createdAt: new Date().toISOString(),
         mode: activeMode,
         adapter: config.adapter,
         retrievedChunks: retrievedChunks.length > 0 ? retrievedChunks : undefined,
         assembledPromptPreview: promptPreview,
       };
-
-      const latestAll = storage.getConversations();
-      const latestIdx = latestAll.findIndex((c) => c.id === conversationId);
-      if (latestIdx !== -1) {
-        latestAll[latestIdx].messages.push(noticeMsg);
-        latestAll[latestIdx].updatedAt = noticeMsg.createdAt;
-        storage.saveConversations(latestAll);
-      }
+      conv.messages.push(noticeMsg);
+      await appendConversationMessageInFirestore(idToken, uid, conversationId, noticeMsg, {
+        messageCount: conv.messages.length,
+      }).catch(() => {});
 
       sendEvent('notice', { message: noticeMsg });
-      sendEvent('done', { conversation: latestAll[latestIdx] ?? conv });
+      sendEvent('done', { conversation: conv });
       res.end();
       return;
     }
 
-    // Honest check: if free cloud provider requires a server-side secret that is not yet set, explain clearly!
     const secretSpec = getAdapterSecretSpec(config.adapter);
     const hasSecret = Boolean(resolveAdapterApiKey(config.adapter));
     if (secretSpec.requiresApiKey && !hasSecret) {
@@ -659,13 +934,8 @@ export function createApiApp(): express.Express {
         role: 'system_notice',
         noticeCode: 'engine_auth_required',
         content:
-          `Engine is configured for ${adapterInfo.label} (${config.modelName}), which is online and free to use, ` +
-          `but the server secret \`${secretSpec.envVarName}\` is not set yet. ` +
-          `Your message was saved to conversation memory` +
-          (retrievedChunks.length > 0
-            ? ` and ${retrievedChunks.length} local knowledge passage${retrievedChunks.length === 1 ? '' : 's'} were retrieved.`
-            : '.') +
-          ` Add a free \`${secretSpec.envVarName}\` in Settings > Secrets and restart/refresh to generate real streamed responses.`,
+          `Engine is configured for ${adapterInfo.label} (${config.modelName}), ` +
+          `but the server secret \`${secretSpec.envVarName}\` is not configured on the backend yet.`,
         createdAt: new Date().toISOString(),
         mode: activeMode,
         adapter: config.adapter,
@@ -673,24 +943,17 @@ export function createApiApp(): express.Express {
         retrievedChunks: retrievedChunks.length > 0 ? retrievedChunks : undefined,
         assembledPromptPreview: promptPreview,
       };
-
-      const latestAll = storage.getConversations();
-      const latestIdx = latestAll.findIndex((c) => c.id === conversationId);
-      if (latestIdx !== -1) {
-        latestAll[latestIdx].messages.push(noticeMsg);
-        latestAll[latestIdx].updatedAt = noticeMsg.createdAt;
-        storage.saveConversations(latestAll);
-      }
+      conv.messages.push(noticeMsg);
+      await appendConversationMessageInFirestore(idToken, uid, conversationId, noticeMsg, {
+        messageCount: conv.messages.length,
+      }).catch(() => {});
 
       sendEvent('notice', { message: noticeMsg });
-      sendEvent('done', { conversation: latestAll[latestIdx] ?? conv });
+      sendEvent('done', { conversation: conv });
       res.end();
       return;
     }
 
-    // Stream from real connected model adapter.
-    // Note: in Node.js HTTP, `req` emits 'close' once the POST body stream ends;
-    // only `res` 'close' with `!res.writableEnded` indicates premature client disconnect.
     const abortController = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded) {
@@ -700,6 +963,7 @@ export function createApiApp(): express.Express {
 
     const adapter = getModelAdapter(config.adapter);
     let accumulated = '';
+    const requestStarted = Date.now();
     const keepaliveTimer = setInterval(() => {
       if (!res.writableEnded && !res.destroyed) {
         res.write(': keepalive\n\n');
@@ -722,7 +986,6 @@ export function createApiApp(): express.Express {
         );
       }
 
-      // Automatic static verification & optional 1-pass syntax self-correction
       let codeVerification: MessageCodeVerification | undefined;
       if (config.autoVerifyCode && accumulated.includes('```')) {
         const workspacePaths = storage.getWorkspaceFiles().map((f) => f.path);
@@ -815,7 +1078,6 @@ export function createApiApp(): express.Express {
             if (abortController.signal.aborted) {
               throw repairErr;
             }
-            // Keep the valid initial response if the optional repair pass fails
           }
         }
 
@@ -841,18 +1103,26 @@ export function createApiApp(): express.Express {
         retrievedChunks: retrievedChunks.length > 0 ? retrievedChunks : undefined,
         codeVerification,
       };
+      conv.messages.push(assistantMsg);
 
-      const latestAll = storage.getConversations();
-      const latestIdx = latestAll.findIndex((c) => c.id === conversationId);
-      if (latestIdx !== -1) {
-        latestAll[latestIdx].messages.push(assistantMsg);
-        latestAll[latestIdx].updatedAt = assistantMsg.createdAt;
-        storage.saveConversations(latestAll);
-      }
+      await Promise.allSettled([
+        appendConversationMessageInFirestore(idToken, uid, conversationId, assistantMsg, {
+          messageCount: conv.messages.length,
+        }),
+        recordAiUsageInFirestore(idToken, {
+          userId: uid,
+          userEmail: req.authUser!.email,
+          adapter: config.adapter,
+          modelName: config.modelName || 'cbboss-default',
+          mode: activeMode,
+          success: true,
+          latencyMs: Date.now() - requestStarted,
+        }),
+      ]);
 
       sendEvent('done', {
         message: assistantMsg,
-        conversation: latestAll[latestIdx] ?? conv,
+        conversation: conv,
       });
       res.end();
     } catch (err) {
@@ -868,13 +1138,10 @@ export function createApiApp(): express.Express {
             modelName: config.modelName,
             retrievedChunks: retrievedChunks.length > 0 ? retrievedChunks : undefined,
           };
-          const latestAll = storage.getConversations();
-          const latestIdx = latestAll.findIndex((c) => c.id === conversationId);
-          if (latestIdx !== -1) {
-            latestAll[latestIdx].messages.push(partialMsg);
-            latestAll[latestIdx].updatedAt = partialMsg.createdAt;
-            storage.saveConversations(latestAll);
-          }
+          conv.messages.push(partialMsg);
+          await appendConversationMessageInFirestore(idToken, uid, conversationId, partialMsg, {
+            messageCount: conv.messages.length,
+          }).catch(() => {});
         }
         res.end();
         return;
@@ -903,17 +1170,25 @@ export function createApiApp(): express.Express {
         retrievedChunks: retrievedChunks.length > 0 ? retrievedChunks : undefined,
         assembledPromptPreview: promptPreview,
       };
+      conv.messages.push(noticeMsg);
 
-      const latestAll = storage.getConversations();
-      const latestIdx = latestAll.findIndex((c) => c.id === conversationId);
-      if (latestIdx !== -1) {
-        latestAll[latestIdx].messages.push(noticeMsg);
-        latestAll[latestIdx].updatedAt = noticeMsg.createdAt;
-        storage.saveConversations(latestAll);
-      }
+      await Promise.allSettled([
+        appendConversationMessageInFirestore(idToken, uid, conversationId, noticeMsg, {
+          messageCount: conv.messages.length,
+        }),
+        recordAiUsageInFirestore(idToken, {
+          userId: uid,
+          userEmail: req.authUser!.email,
+          adapter: config.adapter,
+          modelName: config.modelName || 'cbboss-default',
+          mode: activeMode,
+          success: false,
+          latencyMs: Date.now() - requestStarted,
+        }),
+      ]);
 
       sendEvent('notice', { message: noticeMsg });
-      sendEvent('done', { conversation: latestAll[latestIdx] ?? conv });
+      sendEvent('done', { conversation: conv });
       if (!res.writableEnded) res.end();
     } finally {
       clearInterval(keepaliveTimer);
@@ -921,8 +1196,9 @@ export function createApiApp(): express.Express {
   });
 
   // ---------------------------------------------------------------------------
-  // Custom Knowledge Base & Retrieval (RAG) Routes
+  // Custom Knowledge Base & Retrieval (RAG) Routes (Authenticated Users)
   // ---------------------------------------------------------------------------
+  app.use('/api/knowledge', authenticate, requireVerifiedToken);
   app.get('/api/knowledge', (req, res) => {
     const domain = typeof req.query.domain === 'string' ? req.query.domain : 'all';
     const docs = storage.getKnowledgeDocs();
@@ -1037,8 +1313,9 @@ export function createApiApp(): express.Express {
   });
 
   // ---------------------------------------------------------------------------
-  // Programming Workspace Routes (Multi-File Virtual Project Store)
+  // Programming Workspace Routes (Authenticated Users)
   // ---------------------------------------------------------------------------
+  app.use('/api/workspace', authenticate, requireVerifiedToken);
   app.get('/api/workspace/files', (_req, res) => {
     const files = storage.getWorkspaceFiles().sort((a, b) => a.path.localeCompare(b.path));
     res.json({ files });
@@ -1149,6 +1426,7 @@ export function createApiApp(): express.Express {
   // ---------------------------------------------------------------------------
   // Multi-Language Code Analysis, Safe Auto-Fix, TS Transpile & Scaffolds
   // ---------------------------------------------------------------------------
+  app.use('/api/code', authenticate, requireVerifiedToken);
   app.post('/api/code/analyze', (req, res) => {
     const parsed = z
       .object({
@@ -1256,6 +1534,7 @@ export function createApiApp(): express.Express {
   // ---------------------------------------------------------------------------
   // Roblox Studio Specialist Routes
   // ---------------------------------------------------------------------------
+  app.use('/api/roblox', authenticate, requireVerifiedToken);
   app.get('/api/roblox/templates', (_req, res) => {
     res.json({ templates: ROBLOX_TEMPLATES });
   });
@@ -1314,6 +1593,7 @@ export function createApiApp(): express.Express {
   // ---------------------------------------------------------------------------
   // Future Training & Fine-Tuning Pipeline Routes
   // ---------------------------------------------------------------------------
+  app.use('/api/training', authenticate, requireVerifiedToken);
   app.get('/api/training/state', (_req, res) => {
     const config = storage.getTrainingConfig();
     const samples = storage.getTrainingSamples();
@@ -1463,39 +1743,274 @@ export function createApiApp(): express.Express {
     res.send(body);
   });
 
-  app.post('/api/training/import-from-conversations', (_req, res) => {
-    const conversations = storage.getConversations();
-    const existing = storage.getTrainingSamples();
-    const existingKeys = new Set(existing.map((s) => `${s.instruction}::${s.response}`));
-    const now = new Date().toISOString();
-    let added = 0;
+  app.post('/api/training/import-from-conversations', async (req, res) => {
+    try {
+      const idToken = req.authUser!.idToken!;
+      const summaries = await listUserConversationsFromFirestore(idToken, req.authUser!.uid);
+      const { engine } = await resolveSystemConfig(idToken);
+      const existing = storage.getTrainingSamples();
+      const existingKeys = new Set(existing.map((s) => `${s.instruction}::${s.response}`));
+      const now = new Date().toISOString();
+      let added = 0;
 
-    for (const conv of conversations) {
-      for (let i = 0; i < conv.messages.length - 1; i++) {
-        const cur = conv.messages[i];
-        const next = conv.messages[i + 1];
-        if (cur.role === 'user' && next.role === 'assistant' && cur.content.trim() && next.content.trim()) {
-          const key = `${cur.content.trim()}::${next.content.trim()}`;
-          if (existingKeys.has(key)) continue;
-          existingKeys.add(key);
-          existing.unshift({
-            id: `ts_${crypto.randomUUID().slice(0, 10)}`,
-            domain: conv.mode === 'roblox' ? 'roblox' : conv.mode === 'coding' ? 'general' : 'general',
-            system: storage.getEngineConfig().systemPrompt,
-            instruction: cur.content.trim(),
-            response: next.content.trim(),
-            verified: false,
-            createdAt: now,
-          });
-          added++;
+      for (const summary of summaries.slice(0, 15)) {
+        const conv = await getUserConversationFromFirestore(idToken, req.authUser!.uid, summary.id);
+        if (!conv) continue;
+        for (let i = 0; i < conv.messages.length - 1; i++) {
+          const cur = conv.messages[i];
+          const next = conv.messages[i + 1];
+          if (cur.role === 'user' && next.role === 'assistant' && cur.content.trim() && next.content.trim()) {
+            const key = `${cur.content.trim()}::${next.content.trim()}`;
+            if (existingKeys.has(key)) continue;
+            existingKeys.add(key);
+            existing.unshift({
+              id: `ts_${crypto.randomUUID().slice(0, 10)}`,
+              domain: conv.mode === 'roblox' ? 'roblox' : 'general',
+              system: engine.systemPrompt,
+              instruction: cur.content.trim(),
+              response: next.content.trim(),
+              verified: false,
+              createdAt: now,
+            });
+            added++;
+          }
         }
       }
+
+      if (added > 0) {
+        storage.saveTrainingSamples(existing);
+      }
+      res.json({ added, total: existing.length });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to import training samples.',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Protected Admin & Super Admin Routes
+  // ---------------------------------------------------------------------------
+  app.get('/api/admin/overview', authenticate, requireAdmin, async (req, res) => {
+    try {
+      const idToken = req.authUser!.idToken!;
+      const [users, recentUsage, configState] = await Promise.all([
+        listAllUsersFromFirestore(idToken),
+        listRecentUsageLogsFromFirestore(idToken),
+        resolveSystemConfig(idToken),
+      ]);
+
+      const adapter = getModelAdapter(configState.engine.adapter);
+      const engineHealth = await adapter.healthCheck(configState.engine, { force: false });
+
+      const dayAgoMs = Date.now() - 24 * 60 * 60 * 1000;
+      const activeUsers = users.filter((u) => {
+        const ts = Date.parse(u.lastActiveAt || u.updatedAt);
+        return !Number.isNaN(ts) && ts >= dayAgoMs;
+      }).length;
+      const bannedUsers = users.filter((u) => u.banned).length;
+      const totalAiRequests = users.reduce((sum, u) => sum + (u.requestCount || 0), 0);
+      const requestsLast24h = recentUsage.filter((log) => {
+        const ts = Date.parse(log.createdAt);
+        return !Number.isNaN(ts) && ts >= dayAgoMs;
+      }).length;
+
+      const payload: AdminOverviewResponse = {
+        stats: {
+          totalUsers: users.length,
+          activeUsers,
+          bannedUsers,
+          totalAiRequests,
+          requestsLast24h,
+        },
+        users,
+        recentUsage: recentUsage.slice(0, 40),
+        systemConfig: toSystemConfigPublic(
+          configState.engine,
+          configState.security,
+          configState.updatedBy
+        ),
+        engineHealth,
+      };
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load Admin Dashboard overview.',
+      });
+    }
+  });
+
+  app.patch('/api/admin/users/:uid/ban', authenticate, requireAdmin, async (req, res) => {
+    const parsed = z.object({ banned: z.boolean() }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide { banned: boolean }.' });
+      return;
     }
 
-    if (added > 0) {
-      storage.saveTrainingSamples(existing);
+    const targetUid = req.params.uid;
+    if (!targetUid || targetUid === req.authUser!.uid) {
+      res.status(400).json({ error: 'You cannot ban or unban your own account.' });
+      return;
     }
-    res.json({ added, total: existing.length });
+
+    try {
+      const idToken = req.authUser!.idToken!;
+      const target: AuthUserProfile | null = await getUserProfileDoc(idToken, targetUid);
+      if (!target) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+      if (target.role === 'super_admin' || isSuperAdminEmail(target.email)) {
+        res.status(403).json({ error: 'The Super Admin account cannot be suspended.' });
+        return;
+      }
+      if (!req.authUser!.isSuperAdmin && target.role !== 'user') {
+        res.status(403).json({ error: 'Only the Super Admin can suspend or unsuspend Admin accounts.' });
+        return;
+      }
+
+      const updated = await updateUserAccessInFirestore(idToken, targetUid, {
+        banned: parsed.data.banned,
+      });
+      res.json({ user: updated });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to update suspension status.',
+      });
+    }
+  });
+
+  app.patch('/api/admin/users/:uid/role', authenticate, requireSuperAdmin, async (req, res) => {
+    const parsed = z.object({ role: z.enum(['admin', 'user']) }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Role must be "admin" or "user".' });
+      return;
+    }
+
+    const targetUid = req.params.uid;
+    if (!targetUid || targetUid === req.authUser!.uid) {
+      res.status(400).json({ error: 'Users cannot change their own role.' });
+      return;
+    }
+
+    try {
+      const idToken = req.authUser!.idToken!;
+      const target = await getUserProfileDoc(idToken, targetUid);
+      if (!target) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+      if (target.role === 'super_admin' || isSuperAdminEmail(target.email)) {
+        res.status(403).json({ error: 'The Super Admin role is immutable.' });
+        return;
+      }
+
+      const updated = await updateUserAccessInFirestore(idToken, targetUid, {
+        role: parsed.data.role,
+      });
+      res.json({ user: updated });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to update user role.',
+      });
+    }
+  });
+
+  app.put('/api/admin/config', authenticate, requireSuperAdmin, async (req, res) => {
+    const parsed = engineConfigSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid configuration.' });
+      return;
+    }
+
+    const input = parsed.data;
+    const urlCheck = validateModelEndpoint(input.endpoint);
+    if (!urlCheck.ok) {
+      res.status(400).json({ error: urlCheck.error });
+      return;
+    }
+
+    const freePolicy = validateFreeTierPolicy(input.adapter, input.modelName);
+    if (!freePolicy.ok) {
+      res.status(400).json({ error: freePolicy.error });
+      return;
+    }
+
+    const { engine: prev, security: prevSec } = await resolveSystemConfig(req.authUser!.idToken);
+    const nextEngine: EngineConfigStored = {
+      adapter: input.adapter,
+      endpoint: urlCheck.normalized ?? '',
+      modelName: input.modelName.trim(),
+      systemPrompt: input.systemPrompt.trim(),
+      maxContextTokens: input.maxContextTokens,
+      ragEnabledByDefault: input.ragEnabledByDefault,
+      ragTopK: input.ragTopK,
+      timeoutMs: input.timeoutMs,
+      autoVerifyCode:
+        typeof input.autoVerifyCode === 'boolean' ? input.autoVerifyCode : prev.autoVerifyCode,
+      autoRepairPass:
+        typeof input.autoRepairPass === 'boolean' ? input.autoRepairPass : prev.autoRepairPass,
+      updatedAt: new Date().toISOString(),
+    };
+    const nextSecurity: SecuritySettings = {
+      rateLimitPerMinute: input.rateLimitPerMinute ?? prevSec.rateLimitPerMinute,
+      allowRegistrations: input.allowRegistrations ?? prevSec.allowRegistrations,
+      maintenanceMode: input.maintenanceMode ?? prevSec.maintenanceMode,
+    };
+
+    try {
+      storage.saveEngineConfig(nextEngine);
+    } catch {
+      // Ignore read-only local FS on Vercel
+    }
+
+    try {
+      const saved = await saveSystemConfigToFirestore(
+        req.authUser!.idToken!,
+        req.authUser!.uid,
+        { ...nextEngine, ...nextSecurity }
+      );
+      res.json({ systemConfig: toSystemConfigPublic(saved, nextSecurity, saved.updatedBy) });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to save system configuration.',
+      });
+    }
+  });
+
+  app.post('/api/admin/engine/test', authenticate, requireAdmin, async (req, res) => {
+    try {
+      const { engine } = await resolveSystemConfig(req.authUser!.idToken);
+      const override = z
+        .object({
+          adapter: ADAPTER_ENUM.optional(),
+          endpoint: z.string().max(400).optional(),
+          modelName: z.string().max(180).optional(),
+        })
+        .safeParse(req.body ?? {});
+
+      const candidate =
+        req.authUser!.isSuperAdmin && override.success
+          ? {
+              ...engine,
+              ...(override.data.adapter ? { adapter: override.data.adapter } : {}),
+              ...(typeof override.data.endpoint === 'string'
+                ? { endpoint: override.data.endpoint }
+                : {}),
+              ...(typeof override.data.modelName === 'string'
+                ? { modelName: override.data.modelName }
+                : {}),
+            }
+          : engine;
+
+      const adapter = getModelAdapter(candidate.adapter);
+      const health = await adapter.healthCheck(candidate, { force: true });
+      res.json(health);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to probe AI engine.',
+      });
+    }
   });
 
 

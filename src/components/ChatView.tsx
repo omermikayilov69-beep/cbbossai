@@ -35,6 +35,7 @@ import { CodeBlock } from './CodeBlock';
 interface ChatViewProps {
   engineConfig: EngineConfigPublic | null;
   engineHealth: EngineHealthResult | null;
+  canManageEngine?: boolean;
   onOpenEngineSetup: () => void;
   onSendCodeToWorkspace: (code: string, language: string) => void;
   onDataChanged: () => void;
@@ -67,6 +68,7 @@ const STARTER_PROMPTS: Array<{ label: string; mode: AssistantMode; prompt: strin
 export function ChatView({
   engineConfig,
   engineHealth,
+  canManageEngine = false,
   onOpenEngineSetup,
   onSendCodeToWorkspace,
   onDataChanged,
@@ -582,19 +584,27 @@ export function ChatView({
                 {!isEngineConfigured
                   ? 'Offline mode. Messages still save to memory and run real local RAG retrieval—zero fake AI answers are generated.'
                   : needsProviderSecret
-                    ? `${engineConfig?.modelName || engineConfig?.adapter} (${adapterDisplayName}) requires ${engineConfig?.envVarName || 'a provider token'} in Settings > Secrets.`
+                    ? canManageEngine
+                      ? `${engineConfig?.modelName || engineConfig?.adapter} (${adapterDisplayName}) requires ${engineConfig?.envVarName || 'a provider token'} in server environment variables.`
+                      : 'AI server credentials are not configured yet. Please contact the administrator.'
                     : engineHealth?.message ||
-                      `Model server disconnected (${engineConfig?.modelName || engineConfig?.adapter} at ${engineConfig?.endpoint}).`}
+                      `Model server disconnected (${engineConfig?.modelName || engineConfig?.adapter}).`}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={onOpenEngineSetup}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-white underline underline-offset-4 hover:text-neutral-300 whitespace-nowrap shrink-0"
-            >
-              <Server className="h-3.5 w-3.5" />
-              <span>{needsProviderSecret ? 'Setup Instructions' : 'Configure Engine'}</span>
-            </button>
+            {canManageEngine ? (
+              <button
+                type="button"
+                onClick={onOpenEngineSetup}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-white underline underline-offset-4 hover:text-neutral-300 whitespace-nowrap shrink-0"
+              >
+                <Server className="h-3.5 w-3.5" />
+                <span>{needsProviderSecret ? 'Setup Instructions' : 'Configure Engine'}</span>
+              </button>
+            ) : (
+              <span className="text-[11px] font-mono text-neutral-400 whitespace-nowrap shrink-0">
+                Managed by Admin
+              </span>
+            )}
           </div>
         )}
 
@@ -743,15 +753,17 @@ export function ChatView({
                               </p>
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            onClick={onOpenEngineSetup}
-                            className="btn-primary-silver rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
-                          >
-                            {msg.noticeCode === 'engine_auth_required' || msg.noticeCode === 'engine_error'
-                              ? 'Engine Settings'
-                              : 'Connect Model'}
-                          </button>
+                          {canManageEngine && (
+                            <button
+                              type="button"
+                              onClick={onOpenEngineSetup}
+                              className="btn-primary-silver rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                            >
+                              {msg.noticeCode === 'engine_auth_required' || msg.noticeCode === 'engine_error'
+                                ? 'Engine Settings'
+                                : 'Connect Model'}
+                            </button>
+                          )}
                         </div>
 
                         {msg.retrievedChunks && msg.retrievedChunks.length > 0 && (
@@ -1022,10 +1034,12 @@ export function ChatView({
                 }}
                 placeholder={
                   needsProviderSecret
-                    ? `Add ${engineConfig?.envVarName || 'token'} in Settings > Secrets to stream from ${engineConfig?.modelName} (messages still test memory & RAG)...`
+                    ? canManageEngine
+                      ? `Configure ${engineConfig?.envVarName || 'token'} on the server to stream from ${engineConfig?.modelName}...`
+                      : 'AI engine awaiting server configuration by administrator...'
                     : isEngineConfigured
                       ? `Message ${engineConfig?.modelName || engineConfig?.adapter}... (Enter to send, Shift+Enter for newline)`
-                      : 'Test persistent memory & local RAG retrieval, or configure a model server...'
+                      : 'Message CBBOSS AI...'
                 }
                 className="max-h-48 w-full resize-none bg-transparent px-2 py-1 text-sm text-white placeholder:text-neutral-500 focus:outline-none"
               />

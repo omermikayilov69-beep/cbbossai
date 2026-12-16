@@ -1,13 +1,14 @@
 import type {
   AdapterKind,
+  AdminOverviewResponse,
   AssistantMode,
+  AuthUserProfile,
   ChatMessage,
   CodeAnalysisResult,
   CodeAutoFixResult,
   Conversation,
   ConversationSummary,
   DatasetFormat,
-  EngineConfigPublic,
   EngineHealthResult,
   JsonlValidationResult,
   KnowledgeDocument,
@@ -18,18 +19,32 @@ import type {
   ProjectScaffold,
   RetrievedChunk,
   RobloxTemplate,
+  SystemConfigPublic,
   TrainingConfig,
   TrainingSample,
   WorkspaceFile,
 } from '../shared/types';
+import { getFreshIdToken } from './firebase';
+
+async function buildAuthHeaders(extra?: HeadersInit): Promise<Headers> {
+  const headers = new Headers(extra);
+  if (!headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  headers.set('X-Requested-With', 'XMLHttpRequest');
+  const token = await getFreshIdToken().catch(() => null);
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  return headers;
+}
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers = await buildAuthHeaders(init?.headers);
   const res = await fetch(url, {
     ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
+    credentials: 'include',
+    headers,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -60,7 +75,8 @@ export interface SystemStatus {
   brand: string;
   independent: boolean;
   externalHostedApis: boolean;
-  engine: EngineConfigPublic;
+  engine: SystemConfigPublic;
+  user?: AuthUserProfile;
   counts: {
     conversations: number;
     knowledgeDocs: number;
@@ -81,11 +97,67 @@ export interface TrainingStateResponse {
 }
 
 export const api = {
+  // Authentication & Session
+  getAuthConfig: () =>
+    requestJson<{ brand: string; authRequired: boolean; provider: string }>('/api/auth/config'),
+  createSession: (idToken: string) =>
+    requestJson<{ user: AuthUserProfile }>('/api/auth/session', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ idToken }),
+    }),
+  getMe: () => requestJson<{ user: AuthUserProfile }>('/api/auth/me'),
+  logout: () => requestJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+
+  // System Status
   getStatus: () => requestJson<SystemStatus>('/api/status'),
+
+  // Admin & Super Admin
+  getAdminOverview: () => requestJson<AdminOverviewResponse>('/api/admin/overview'),
+  setUserBan: (uid: string, banned: boolean) =>
+    requestJson<{ user: AuthUserProfile }>(`/api/admin/users/${encodeURIComponent(uid)}/ban`, {
+      method: 'PATCH',
+      body: JSON.stringify({ banned }),
+    }),
+  setUserRole: (uid: string, role: 'admin' | 'user') =>
+    requestJson<{ user: AuthUserProfile }>(`/api/admin/users/${encodeURIComponent(uid)}/role`, {
+      method: 'PATCH',
+      body: JSON.stringify({ role }),
+    }),
+  saveAdminConfig: (payload: {
+    adapter: AdapterKind;
+    endpoint: string;
+    modelName: string;
+    systemPrompt: string;
+    maxContextTokens: number;
+    ragEnabledByDefault: boolean;
+    ragTopK: number;
+    timeoutMs: number;
+    autoVerifyCode?: boolean;
+    autoRepairPass?: boolean;
+    rateLimitPerMinute?: number;
+    allowRegistrations?: boolean;
+    maintenanceMode?: boolean;
+  }) =>
+    requestJson<{ systemConfig: SystemConfigPublic }>('/api/admin/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  testAdminEngine: (override?: {
+    adapter?: AdapterKind;
+    endpoint?: string;
+    modelName?: string;
+  }) =>
+    requestJson<EngineHealthResult>('/api/admin/engine/test', {
+      method: 'POST',
+      body: JSON.stringify(override ?? {}),
+    }),
 
   // Engine
   getAdapters: () => requestJson<{ adapters: AdapterMetadata[] }>('/api/engine/adapters'),
-  getEngineConfig: () => requestJson<{ config: EngineConfigPublic }>('/api/engine/config'),
+  getEngineConfig: () => requestJson<{ config: SystemConfigPublic }>('/api/engine/config'),
   saveEngineConfig: (payload: {
     adapter: AdapterKind;
     endpoint: string;
@@ -98,7 +170,7 @@ export const api = {
     autoVerifyCode?: boolean;
     autoRepairPass?: boolean;
   }) =>
-    requestJson<{ config: EngineConfigPublic }>('/api/engine/config', {
+    requestJson<{ config: SystemConfigPublic }>('/api/engine/config', {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
@@ -160,9 +232,11 @@ export const api = {
       onDone?: (data: { message?: ChatMessage; conversation: Conversation }) => void;
     }
   ) => {
+    const headers = await buildAuthHeaders();
     const res = await fetch('/api/chat/stream', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      headers,
       body: JSON.stringify(payload),
       signal: handlers.signal,
     });

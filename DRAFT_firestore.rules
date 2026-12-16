@@ -1,0 +1,454 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Hardened Primitives
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && request.auth.token.email.size() >= 3
+        && request.auth.token.email.size() <= 254;
+    }
+
+    function isSuperAdmin() {
+      return isVerified() && request.auth.token.email == 'omermikayilov69@gmail.com';
+    }
+
+    function callerUserExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function callerUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isNotBanned() {
+      return !callerUserExists() || callerUserData().banned == false;
+    }
+
+    function isAdmin() {
+      return isSuperAdmin()
+        || (isVerified() && callerUserExists() && callerUserData().banned == false && callerUserData().role == 'admin');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints (Anti-Update-Gap & Strict Schema)
+    // -------------------------------------------------------------------------
+    function isValidUser(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'displayName',
+          'photoURL',
+          'role',
+          'banned',
+          'requestCount',
+          'createdAt',
+          'updatedAt',
+          'lastActiveAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'photoURL',
+          'role',
+          'banned',
+          'requestCount',
+          'createdAt',
+          'updatedAt',
+          'lastActiveAt'
+        ])
+        && data.uid is string
+        && data.uid == userId
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.displayName is string
+        && data.displayName.size() <= 120
+        && data.photoURL is string
+        && data.photoURL.size() <= 500
+        && data.role in ['super_admin', 'admin', 'user']
+        && (data.role != 'super_admin' || data.email == 'omermikayilov69@gmail.com')
+        && data.banned is bool
+        && data.requestCount is int
+        && data.requestCount >= 0
+        && data.requestCount <= 10000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.lastActiveAt is timestamp;
+    }
+
+    function isValidConversation(data, conversationId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'title',
+          'mode',
+          'ragEnabled',
+          'messageCount',
+          'lastMessagePreview',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'title',
+          'mode',
+          'ragEnabled',
+          'messageCount',
+          'lastMessagePreview',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id is string
+        && data.id == conversationId
+        && data.id.size() >= 1
+        && data.id.size() <= 128
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && data.mode in ['general', 'coding', 'roblox']
+        && data.ragEnabled is bool
+        && data.messageCount is int
+        && data.messageCount >= 0
+        && data.messageCount <= 100000
+        && data.lastMessagePreview is string
+        && data.lastMessagePreview.size() <= 200
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMessage(data, messageId) {
+      return data.keys().hasAll(['id', 'ownerId', 'role', 'content', 'createdAt'])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'role',
+          'content',
+          'mode',
+          'adapter',
+          'modelName',
+          'noticeCode',
+          'createdAt'
+        ])
+        && data.id is string
+        && data.id == messageId
+        && data.id.size() >= 1
+        && data.id.size() <= 128
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.role in ['user', 'assistant', 'system_notice']
+        && data.content is string
+        && data.content.size() <= 120000
+        && (!('mode' in data) || data.mode in ['general', 'coding', 'roblox'])
+        && (!('adapter' in data) || (data.adapter is string && data.adapter.size() <= 40))
+        && (!('modelName' in data) || (data.modelName is string && data.modelName.size() <= 180))
+        && (!('noticeCode' in data) || (data.noticeCode is string && data.noticeCode.size() <= 60))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSystemConfig(data) {
+      return data.keys().hasAll([
+          'adapter',
+          'endpoint',
+          'modelName',
+          'systemPrompt',
+          'maxContextTokens',
+          'ragEnabledByDefault',
+          'ragTopK',
+          'timeoutMs',
+          'autoVerifyCode',
+          'autoRepairPass',
+          'rateLimitPerMinute',
+          'allowRegistrations',
+          'maintenanceMode',
+          'updatedBy',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'adapter',
+          'endpoint',
+          'modelName',
+          'systemPrompt',
+          'maxContextTokens',
+          'ragEnabledByDefault',
+          'ragTopK',
+          'timeoutMs',
+          'autoVerifyCode',
+          'autoRepairPass',
+          'rateLimitPerMinute',
+          'allowRegistrations',
+          'maintenanceMode',
+          'updatedBy',
+          'updatedAt'
+        ])
+        && data.adapter in [
+          'unconfigured',
+          'huggingface',
+          'openrouter_free',
+          'groq_free',
+          'ollama',
+          'llamacpp',
+          'vllm',
+          'tgi',
+          'custom'
+        ]
+        && data.endpoint is string
+        && data.endpoint.size() <= 400
+        && data.modelName is string
+        && data.modelName.size() <= 180
+        && data.systemPrompt is string
+        && data.systemPrompt.size() >= 1
+        && data.systemPrompt.size() <= 6000
+        && data.maxContextTokens is int
+        && data.maxContextTokens >= 512
+        && data.maxContextTokens <= 262144
+        && data.ragEnabledByDefault is bool
+        && data.ragTopK is int
+        && data.ragTopK >= 1
+        && data.ragTopK <= 12
+        && data.timeoutMs is int
+        && data.timeoutMs >= 2000
+        && data.timeoutMs <= 300000
+        && data.autoVerifyCode is bool
+        && data.autoRepairPass is bool
+        && data.rateLimitPerMinute is int
+        && data.rateLimitPerMinute >= 1
+        && data.rateLimitPerMinute <= 120
+        && data.allowRegistrations is bool
+        && data.maintenanceMode is bool
+        && data.updatedBy is string
+        && data.updatedBy == request.auth.uid
+        && data.updatedBy.size() <= 128
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUsageLog(data, logId) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'userEmail',
+          'adapter',
+          'modelName',
+          'mode',
+          'success',
+          'latencyMs',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'userId',
+          'userEmail',
+          'adapter',
+          'modelName',
+          'mode',
+          'success',
+          'latencyMs',
+          'createdAt'
+        ])
+        && data.id is string
+        && data.id == logId
+        && data.id.size() >= 1
+        && data.id.size() <= 128
+        && data.userId is string
+        && data.userId.size() >= 1
+        && data.userId.size() <= 128
+        && data.userEmail is string
+        && data.userEmail.size() >= 3
+        && data.userEmail.size() <= 254
+        && data.adapter is string
+        && data.adapter.size() <= 40
+        && data.modelName is string
+        && data.modelName.size() <= 180
+        && data.mode in ['general', 'coding', 'roblox']
+        && data.success is bool
+        && data.latencyMs is int
+        && data.latencyMs >= 0
+        && data.latencyMs <= 600000
+        && data.createdAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Rules
+    // -------------------------------------------------------------------------
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isVerified() && (isOwner(userId) || isAdmin());
+      allow list: if isVerified() && isAdmin();
+      allow create: if isValidId(userId)
+        && isVerified()
+        && isOwner(userId)
+        && isValidUser(incoming(), userId)
+        && incoming().email == request.auth.token.email
+        && incoming().requestCount == 0
+        && incoming().banned == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().lastActiveAt == request.time
+        && (
+          (isSuperAdmin() && incoming().role == 'super_admin')
+          || (!isSuperAdmin() && incoming().role == 'user')
+        );
+      allow update: if isValidId(userId)
+        && isVerified()
+        && isValidUser(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().banned == existing().banned
+            && (
+              incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'lastActiveAt', 'updatedAt'])
+              || (
+                !existing().banned
+                && incoming().requestCount == existing().requestCount + 1
+                && incoming().diff(existing()).affectedKeys().hasOnly(['requestCount', 'lastActiveAt', 'updatedAt'])
+              )
+            )
+          )
+          || (
+            isSuperAdmin()
+            && userId != request.auth.uid
+            && existing().role != 'super_admin'
+            && incoming().role in ['admin', 'user']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'banned', 'updatedAt'])
+          )
+          || (
+            isAdmin()
+            && !isSuperAdmin()
+            && userId != request.auth.uid
+            && existing().role == 'user'
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['banned', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /conversations/{conversationId} {
+      allow get: if isValidId(conversationId) && isVerified() && existing().ownerId == request.auth.uid;
+      allow list: if isVerified() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(conversationId)
+        && isVerified()
+        && isNotBanned()
+        && isValidConversation(incoming(), conversationId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(conversationId)
+        && isVerified()
+        && isNotBanned()
+        && isValidConversation(incoming(), conversationId)
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'mode',
+          'ragEnabled',
+          'messageCount',
+          'lastMessagePreview',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(conversationId) && isVerified() && existing().ownerId == request.auth.uid;
+
+      match /messages/{messageId} {
+        allow get: if isValidId(conversationId)
+          && isValidId(messageId)
+          && isVerified()
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+        allow list: if isValidId(conversationId)
+          && isVerified()
+          && resource.data.ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+        allow create: if isValidId(conversationId)
+          && isValidId(messageId)
+          && isVerified()
+          && isNotBanned()
+          && isValidMessage(incoming(), messageId)
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+        allow update: if false;
+        allow delete: if isValidId(conversationId)
+          && isValidId(messageId)
+          && isVerified()
+          && existing().ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+      }
+    }
+
+    match /systemConfig/{configId} {
+      allow get: if configId == 'global' && isVerified() && isNotBanned();
+      allow list: if false;
+      allow create: if configId == 'global'
+        && isSuperAdmin()
+        && isValidSystemConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if configId == 'global'
+        && isSuperAdmin()
+        && isValidSystemConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /usageLogs/{logId} {
+      allow get: if isValidId(logId) && isVerified() && isAdmin();
+      allow list: if isVerified() && isAdmin();
+      allow create: if isValidId(logId)
+        && isVerified()
+        && isNotBanned()
+        && isValidUsageLog(incoming(), logId)
+        && incoming().userId == request.auth.uid
+        && incoming().userEmail == request.auth.token.email
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}
