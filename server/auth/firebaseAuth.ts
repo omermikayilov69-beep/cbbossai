@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { NextFunction, Request, Response } from 'express';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
@@ -45,11 +46,26 @@ declare global {
 let cachedConfig: FirebaseRuntimeConfig | null = null;
 let fallbackSessionSecret: string | null = null;
 
+function findFirebaseConfigPath(): string | null {
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    path.resolve(moduleDir, '../../firebase-applet-config.json'),
+    path.resolve(moduleDir, '../firebase-applet-config.json'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
 export function getFirebaseRuntimeConfig(): FirebaseRuntimeConfig {
   if (cachedConfig) return cachedConfig;
-  const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+  const configPath = findFirebaseConfigPath();
   let raw: Partial<FirebaseRuntimeConfig> = {};
-  if (fs.existsSync(configPath)) {
+  if (configPath) {
     raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Partial<FirebaseRuntimeConfig>;
   }
   const projectId = (process.env.FIREBASE_PROJECT_ID || raw.projectId || '').trim();

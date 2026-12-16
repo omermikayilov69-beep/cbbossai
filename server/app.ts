@@ -58,10 +58,14 @@ import type {
 import {
   clearSessionCookie,
   createAuthMiddlewares,
+  extractBearerToken,
   isSuperAdminEmail,
+  parseCookies,
+  SESSION_COOKIE_NAME,
   setSessionCookie,
   signSessionCookieValue,
   verifyGoogleFirebaseIdToken,
+  verifySessionCookieValue,
 } from './auth/firebaseAuth.ts';
 import { checkUserRateLimit } from './auth/rateLimit.ts';
 import {
@@ -293,10 +297,82 @@ export function createApiApp(): express.Express {
     });
   });
 
+  app.get('/api/auth/session', async (req, res) => {
+    const bearer = extractBearerToken(req);
+    if (bearer) {
+      try {
+        const verified = await verifyGoogleFirebaseIdToken(bearer);
+        const profile = await getUserProfileDoc(verified.idToken, verified.uid).catch(() => null);
+        const superAdmin = isSuperAdminEmail(verified.email);
+        if (profile?.banned && !superAdmin) {
+          clearSessionCookie(req, res);
+          res.status(403).json({
+            authenticated: false,
+            banned: true,
+            user: null,
+            error: 'Your account has been suspended by an administrator.',
+          });
+          return;
+        }
+        const now = new Date().toISOString();
+        res.json({
+          authenticated: true,
+          user: profile ?? {
+            uid: verified.uid,
+            email: verified.email,
+            displayName: verified.displayName,
+            photoURL: verified.photoURL,
+            role: superAdmin ? 'super_admin' : 'user',
+            banned: false,
+            requestCount: 0,
+            isSuperAdmin: superAdmin,
+            createdAt: now,
+            updatedAt: now,
+            lastActiveAt: now,
+          },
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Invalid or expired Google session token.';
+        res.status(401).json({ authenticated: false, user: null, error: msg });
+      }
+      return;
+    }
+
+    const cookies = parseCookies(req.headers.cookie);
+    const rawSession = cookies[SESSION_COOKIE_NAME];
+    if (rawSession) {
+      const session = verifySessionCookieValue(rawSession);
+      if (session) {
+        const superAdmin = isSuperAdminEmail(session.email);
+        res.json({
+          authenticated: true,
+          user: {
+            uid: session.uid,
+            email: session.email,
+            displayName: session.displayName,
+            photoURL: session.photoURL,
+            role: superAdmin ? 'super_admin' : 'user',
+            isSuperAdmin: superAdmin,
+          },
+        });
+        return;
+      }
+      clearSessionCookie(req, res);
+    }
+
+    res.json({ authenticated: false, user: null });
+  });
+
   app.post('/api/auth/session', async (req, res) => {
+    const bodyToken =
+      req.body && typeof (req.body as { idToken?: unknown }).idToken === 'string'
+        ? (req.body as { idToken: string }).idToken
+        : undefined;
+    const candidateToken = bodyToken || extractBearerToken(req);
+
     const parsed = z
       .object({ idToken: z.string().min(10).max(8192) })
-      .safeParse(req.body);
+      .safeParse({ idToken: candidateToken });
 
     if (!parsed.success) {
       res.status(400).json({ error: 'Valid Google session token is required.' });
@@ -335,7 +411,7 @@ export function createApiApp(): express.Express {
         photoURL: profile.photoURL,
       });
       setSessionCookie(req, res, cookieValue);
-      res.json({ user: profile });
+      res.json({ authenticated: true, user: profile });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Google authentication verification failed.';
       const status = /disabled|suspended/i.test(msg) ? 403 : 401;
