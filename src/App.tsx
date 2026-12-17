@@ -593,31 +593,23 @@ export default function App() {
               mobileNavOpen ? 'translate-x-0' : '-translate-x-full'
             } absolute inset-y-0 left-0 z-50 flex w-60 shrink-0 flex-col border-r border-white/[0.08] bg-[#080808] transition-transform duration-200 md:static md:translate-x-0`}
           >
-            <div className="flex h-14 items-center justify-between border-b border-white/[0.08] px-5">
+            <div className="flex h-14 items-center justify-between gap-2 border-b border-white/[0.08] px-4">
               <button
                 type="button"
                 onClick={() => {
                   setActiveTab('chat');
                   setMobileNavOpen(false);
                 }}
-                className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 transition-opacity hover:opacity-90"
+                className="flex min-w-0 flex-1 items-center gap-2.5 text-left transition-opacity hover:opacity-90"
               >
-                <span className="flex h-7 w-7 items-center justify-center rounded-md border border-white/25 bg-white/[0.06]">
-                  <svg
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    className="h-3.5 w-3.5 text-white"
-                    aria-hidden="true"
-                  >
-                    <path
-                      d="M12 2.75L20.25 7.5V16.5L12 21.25L3.75 16.5V7.5L12 2.75Z"
-                      stroke="currentColor"
-                      strokeWidth="1.6"
-                    />
-                    <circle cx="12" cy="12" r="2" fill="currentColor" />
-                  </svg>
-                </span>
-                <span className="cbboss-wordmark font-display text-sm font-bold tracking-tight">
+                <img
+                  src="/assets/aistudio/CBBOSS_AI_Karanl_k_Teknoloji_Logosu_37dbe17f.png"
+                  alt="CBBOSS AI Logo"
+                  loading="eager"
+                  decoding="async"
+                  className="h-9 w-auto max-w-full shrink-0 object-contain sm:h-10"
+                />
+                <span className="cbboss-wordmark truncate font-display text-sm font-bold tracking-tight">
                   CBBOSS AI
                 </span>
               </button>
