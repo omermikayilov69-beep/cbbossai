@@ -52,6 +52,8 @@ export function AdminDashboardView({
   const [adapter, setAdapter] = useState<AdapterKind>('openrouter_free');
   const [endpoint, setEndpoint] = useState('');
   const [modelName, setModelName] = useState('');
+  const [groqFallbackEnabled, setGroqFallbackEnabled] = useState(true);
+  const [groqModelName, setGroqModelName] = useState('');
   const [systemPrompt, setSystemPrompt] = useState('');
   const [maxContextTokens, setMaxContextTokens] = useState(8192);
   const [ragEnabledByDefault, setRagEnabledByDefault] = useState(true);
@@ -70,6 +72,8 @@ export function AdminDashboardView({
     setAdapter(cfg.adapter);
     setEndpoint(cfg.endpoint);
     setModelName(cfg.modelName);
+    setGroqFallbackEnabled(cfg.groqFallbackEnabled ?? true);
+    setGroqModelName(cfg.groqModelName ?? '');
     setSystemPrompt(cfg.systemPrompt);
     setMaxContextTokens(cfg.maxContextTokens);
     setRagEnabledByDefault(cfg.ragEnabledByDefault);
@@ -222,6 +226,8 @@ export function AdminDashboardView({
         adapter,
         endpoint,
         modelName,
+        groqFallbackEnabled,
+        groqModelName: groqModelName.trim(),
         systemPrompt,
         maxContextTokens: Number(maxContextTokens) || 8192,
         ragEnabledByDefault,
@@ -702,6 +708,37 @@ export function AdminDashboardView({
                       disabled={!currentUser.isSuperAdmin}
                       onChange={(e) => setTimeoutMs(Number(e.target.value))}
                       className="w-full rounded-lg border border-white/15 bg-black/70 px-3 py-2 font-mono text-xs text-white tabular-nums focus:border-white/40 focus:outline-none disabled:opacity-60"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-2 rounded-lg border border-white/10 bg-black/40 p-3">
+                  <label className="flex items-center justify-between gap-3 cursor-pointer">
+                    <div>
+                      <div className="text-xs font-medium text-white">Groq Free Tier Fallback</div>
+                      <div className="text-[11px] text-neutral-400">
+                        Auto-retry with Groq on OpenRouter HTTP 429, 502, 503, or 504.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={groqFallbackEnabled}
+                      disabled={!currentUser.isSuperAdmin}
+                      onChange={(e) => setGroqFallbackEnabled(e.target.checked)}
+                      className="h-4 w-4 accent-white"
+                    />
+                  </label>
+                  <div className="space-y-1">
+                    <label className="block text-[11px] text-neutral-400">
+                      Groq Fallback Model (empty = Auto verified from /models)
+                    </label>
+                    <input
+                      type="text"
+                      value={groqModelName}
+                      disabled={!currentUser.isSuperAdmin || !groqFallbackEnabled}
+                      onChange={(e) => setGroqModelName(e.target.value)}
+                      placeholder="Auto (verified from Groq /models)"
+                      className="w-full rounded-lg border border-white/15 bg-black/70 px-3 py-1.5 font-mono text-xs text-white placeholder:text-neutral-500 focus:border-white/40 focus:outline-none disabled:opacity-50"
                     />
                   </div>
                 </div>

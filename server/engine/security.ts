@@ -304,16 +304,10 @@ export function validateFreeTierPolicy(
   }
 
   if (adapter === 'groq_free') {
-    if (!trimmed) {
+    if (trimmed && BLOCKED_PAID_MODEL_PREFIXES.some((p) => lower.startsWith(p))) {
       return {
         ok: false,
-        error: 'Groq Free Tier requires a model ID (such as qwen/qwen3-32b or llama-3.3-70b-versatile).',
-      };
-    }
-    if (BLOCKED_PAID_MODEL_PREFIXES.some((p) => lower.startsWith(p))) {
-      return {
-        ok: false,
-        error: `Blocked unsupported/paid model "${trimmed}" on Groq Free Tier. Select an open-weight Groq model such as qwen/qwen3-32b.`,
+        error: `Blocked unsupported model "${trimmed}" on Groq Free Tier. Select a verified model from Groq's /models endpoint.`,
       };
     }
   }
@@ -324,6 +318,7 @@ export function validateFreeTierPolicy(
 export function toPublicEngineConfig(stored: EngineConfigStored): EngineConfigPublic {
   const spec = getAdapterSecretSpec(stored.adapter);
   const resolved = resolveAdapterApiKey(stored.adapter);
+  const hasGroqApiKey = Boolean(resolveAdapterApiKey('groq_free'));
   return {
     adapter: stored.adapter,
     endpoint: stored.endpoint,
@@ -332,6 +327,10 @@ export function toPublicEngineConfig(stored: EngineConfigStored): EngineConfigPu
     requiresApiKey: spec.requiresApiKey,
     envVarName: spec.envVarName,
     keySource: resolved ? 'env' : 'none',
+    groqFallbackEnabled: stored.groqFallbackEnabled !== false,
+    groqModelName: stored.groqModelName ?? '',
+    hasGroqApiKey,
+    groqEndpoint: 'https://api.groq.com/openai/v1',
     systemPrompt: stored.systemPrompt,
     maxContextTokens: stored.maxContextTokens,
     ragEnabledByDefault: stored.ragEnabledByDefault,

@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AdapterKind,
   AssistantMode,
   ChatMessage,
   Conversation,
@@ -44,6 +45,7 @@ interface ChatViewProps {
   onSendCodeToWorkspace: (code: string, language: string) => void;
   onDataChanged: () => void;
   onRefreshHealth?: () => void;
+  onProviderActivity?: () => void;
 }
 
 const STARTER_PROMPTS: Array<{ label: string; mode: AssistantMode; prompt: string }> = [
@@ -79,6 +81,7 @@ export function ChatView({
   onSendCodeToWorkspace,
   onDataChanged,
   onRefreshHealth,
+  onProviderActivity,
 }: ChatViewProps) {
   const [summaries, setSummaries] = useState<ConversationSummary[]>([]);
   const [activeConv, setActiveConv] = useState<Conversation | null>(null);
@@ -93,6 +96,12 @@ export function ChatView({
   const [streamingMemories, setStreamingMemories] = useState<
     Array<{ id: string; category: MemoryCategory; content: string }>
   >([]);
+  const [streamProviderInfo, setStreamProviderInfo] = useState<{
+    adapter: AdapterKind;
+    modelName: string;
+    fallbackUsed: boolean;
+    reason?: string;
+  } | null>(null);
   const [memoryBanner, setMemoryBanner] = useState<string | null>(null);
   const [repairNotice, setRepairNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -308,6 +317,7 @@ export function ChatView({
       setStreamingText('');
       setStreamingChunks([]);
       setStreamingMemories([]);
+      setStreamProviderInfo(null);
       setMemoryBanner(null);
       setRepairNotice(null);
 
@@ -333,6 +343,10 @@ export function ChatView({
             setStreamingMemories(list);
           },
           onRetrieval: (chunks) => setStreamingChunks(chunks),
+          onProviderSwitch: (info) => {
+            setStreamProviderInfo(info);
+            onProviderActivity?.();
+          },
           onRepairStart: (info) => {
             setRepairNotice(info.message);
             setStreamingText('');
@@ -345,14 +359,19 @@ export function ChatView({
               );
             }
             onRefreshHealth?.();
+            onProviderActivity?.();
           },
-          onDone: ({ conversation, savedMemories }) => {
+          onDone: ({ conversation, savedMemories, provider }) => {
             receivedDone = true;
             setActiveConv(conversation);
             setStreamingText('');
             setStreamingChunks([]);
             setStreamingMemories([]);
+            setStreamProviderInfo(null);
             setRepairNotice(null);
+            if (provider) {
+              onProviderActivity?.();
+            }
             if (savedMemories && savedMemories.length > 0) {
               setMemoryBanner(
                 `Saved ${savedMemories.length} new personal memor${savedMemories.length === 1 ? 'y' : 'ies'}: "${savedMemories[0].content}"`
@@ -404,6 +423,7 @@ export function ChatView({
       setStreamingText('');
       setStreamingChunks([]);
       setStreamingMemories([]);
+      setStreamProviderInfo(null);
       abortRef.current = null;
     }
   };
@@ -1007,12 +1027,24 @@ export function ChatView({
                       <span>
                         {repairNotice
                           ? repairNotice
-                          : streamingText
-                            ? `Streaming from ${engineConfig?.modelName || 'configured model'}`
-                            : streamingChunks.length > 0
-                              ? `Retrieved ${streamingChunks.length} passages, awaiting model response...`
-                              : `Querying ${engineConfig?.modelName || 'configured engine'}...`}
+                          : streamProviderInfo?.fallbackUsed
+                            ? streamingText
+                              ? `Streaming via Groq Fallback (${streamProviderInfo.modelName})`
+                              : `Switched to Groq Fallback (${streamProviderInfo.modelName})`
+                            : streamingText
+                              ? `Streaming from ${engineConfig?.modelName || 'configured model'}`
+                              : streamingChunks.length > 0
+                                ? `Retrieved ${streamingChunks.length} passages, awaiting model response...`
+                                : `Querying ${engineConfig?.modelName || 'configured engine'}...`}
                       </span>
+                      {streamProviderInfo?.reason && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono text-[11px] text-neutral-300">
+                            {streamProviderInfo.reason}
+                          </span>
+                        </>
+                      )}
                       {streamingMemories.length > 0 && (
                         <>
                           <span aria-hidden="true">·</span>

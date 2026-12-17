@@ -10,6 +10,7 @@ import type {
   ConversationSummary,
   DatasetFormat,
   EngineHealthResult,
+  EngineProvidersOverview,
   JsonlValidationResult,
   KnowledgeDocument,
   KnowledgeDomain,
@@ -18,6 +19,7 @@ import type {
   MessageAttachment,
   MessageCodeVerification,
   ProjectScaffold,
+  ProviderConnectionStatus,
   RetrievedChunk,
   RobloxTemplate,
   SystemConfigPublic,
@@ -186,6 +188,8 @@ export const api = {
     adapter: AdapterKind;
     endpoint: string;
     modelName: string;
+    groqFallbackEnabled?: boolean;
+    groqModelName?: string;
     systemPrompt: string;
     maxContextTokens: number;
     ragEnabledByDefault: boolean;
@@ -218,6 +222,8 @@ export const api = {
     adapter: AdapterKind;
     endpoint: string;
     modelName: string;
+    groqFallbackEnabled?: boolean;
+    groqModelName?: string;
     systemPrompt: string;
     maxContextTokens: number;
     ragEnabledByDefault: boolean;
@@ -240,6 +246,22 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(override ?? {}),
     }),
+  getProviders: () =>
+    requestJson<{ providers: EngineProvidersOverview }>('/api/engine/providers'),
+  testProvider: (payload: {
+    provider: 'openrouter' | 'groq' | 'all';
+    openrouterEndpoint?: string;
+    openrouterModel?: string;
+    groqModel?: string;
+    force?: boolean;
+  }) =>
+    requestJson<{ providers: EngineProvidersOverview; tested: ProviderConnectionStatus }>(
+      '/api/engine/providers/test',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
 
   // Conversations
   listConversations: () =>
@@ -297,6 +319,30 @@ export const api = {
       method: 'DELETE',
     }),
 
+  // Non-streaming chat completion (supports automatic OpenRouter -> Groq fallback)
+  completeChat: (payload: {
+    conversationId: string;
+    message: string;
+    mode?: AssistantMode;
+    ragEnabled?: boolean;
+    attachments?: MessageAttachment[];
+    regenerate?: boolean;
+  }) =>
+    requestJson<{
+      message: ChatMessage;
+      conversation: Conversation;
+      savedMemories?: UserMemory[];
+      provider?: {
+        adapter: AdapterKind;
+        modelName: string;
+        fallbackUsed: boolean;
+        reason?: string;
+      };
+    }>('/api/chat/complete', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   // Streaming chat
   streamChat: async (
     payload: {
@@ -314,6 +360,12 @@ export const api = {
         recalled: Array<{ id: string; category: MemoryCategory; content: string }>;
       }) => void;
       onRetrieval?: (chunks: RetrievedChunk[]) => void;
+      onProviderSwitch?: (info: {
+        adapter: AdapterKind;
+        modelName: string;
+        fallbackUsed: boolean;
+        reason?: string;
+      }) => void;
       onToken?: (token: string) => void;
       onRepairStart?: (info: { errorCount: number; message: string }) => void;
       onVerification?: (verification: MessageCodeVerification) => void;
@@ -322,6 +374,12 @@ export const api = {
         message?: ChatMessage;
         conversation: Conversation;
         savedMemories?: UserMemory[];
+        provider?: {
+          adapter: AdapterKind;
+          modelName: string;
+          fallbackUsed: boolean;
+          reason?: string;
+        };
       }) => void;
     }
   ) => {
@@ -380,6 +438,8 @@ export const api = {
           handlers.onMemory?.(parsed);
         } else if (currentEvent === 'retrieval') {
           handlers.onRetrieval?.(parsed.chunks ?? []);
+        } else if (currentEvent === 'provider') {
+          handlers.onProviderSwitch?.(parsed);
         } else if (currentEvent === 'token') {
           handlers.onToken?.(parsed.token ?? '');
         } else if (currentEvent === 'repair_start') {

@@ -25,6 +25,7 @@ import {
 import type {
   AuthUserProfile,
   EngineHealthResult,
+  EngineProvidersOverview,
   SystemConfigPublic,
 } from './shared/types';
 import { api, ApiRequestError, type SystemStatus } from './lib/api';
@@ -107,6 +108,7 @@ export default function App() {
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [engineConfig, setEngineConfig] = useState<SystemConfigPublic | null>(null);
   const [engineHealth, setEngineHealth] = useState<EngineHealthResult | null>(null);
+  const [providersOverview, setProvidersOverview] = useState<EngineProvidersOverview | null>(null);
   const [workspaceRefresh, setWorkspaceRefresh] = useState(0);
 
   const isAdmin = Boolean(
@@ -180,6 +182,7 @@ export default function App() {
         setStatus(null);
         setEngineConfig(null);
         setEngineHealth(null);
+        setProvidersOverview(null);
         setAuthReady(true);
         return;
       }
@@ -276,12 +279,25 @@ export default function App() {
     };
   }, [currentUserUid, currentUserBanned, refreshStatus]);
 
-  // Check active model server health once authenticated & config loads
+  const refreshProviders = useCallback(async () => {
+    if (!currentUserUid || currentUserBanned) return;
+    try {
+      const { providers } = await api.getProviders();
+      setProvidersOverview(providers);
+    } catch {
+      // Ignore transient errors
+    }
+  }, [currentUserUid, currentUserBanned]);
+
+  // Check active model server health & provider overview once authenticated & config loads
   useEffect(() => {
     if (!currentUserUid || currentUserBanned || !engineConfig) return;
     void api
       .checkEngineHealth()
-      .then((res) => setEngineHealth(res))
+      .then((res) => {
+        setEngineHealth(res);
+        void refreshProviders();
+      })
       .catch(() => {});
   }, [
     currentUserUid,
@@ -290,6 +306,9 @@ export default function App() {
     engineConfig?.endpoint,
     engineConfig?.modelName,
     engineConfig?.hasApiKey,
+    engineConfig?.groqFallbackEnabled,
+    engineConfig?.groqModelName,
+    refreshProviders,
   ]);
 
   const handleGoogleLogin = async () => {
@@ -343,6 +362,7 @@ export default function App() {
     setStatus(null);
     setEngineConfig(null);
     setEngineHealth(null);
+    setProvidersOverview(null);
     setActiveTab('chat');
   };
 
@@ -354,13 +374,18 @@ export default function App() {
     (cfg: SystemConfigPublic) => {
       setEngineConfig(cfg);
       void refreshStatus();
+      void refreshProviders();
     },
-    [refreshStatus]
+    [refreshStatus, refreshProviders]
   );
 
-  const handleHealthUpdated = useCallback((res: EngineHealthResult) => {
-    setEngineHealth(res);
-  }, []);
+  const handleHealthUpdated = useCallback(
+    (res: EngineHealthResult) => {
+      setEngineHealth(res);
+      void refreshProviders();
+    },
+    [refreshProviders]
+  );
 
   const handleSendCodeToWorkspace = async (code: string, language: string) => {
     const extMap: Record<string, string> = {
@@ -532,15 +557,17 @@ export default function App() {
       ? engineHealth.hasApiKey
       : Boolean(engineConfig?.hasApiKey);
 
-  const engineLabel = engineHealth?.connected
-    ? `Connected · ${providerLabel} · ${engineConfig?.modelName || ''}`
-    : engineConfig?.adapter && engineConfig.adapter !== 'unconfigured'
-      ? engineConfig.requiresApiKey && !effectiveHasApiKey
-        ? `Needs ${engineConfig.envVarName || 'Token'} · ${providerLabel} · ${engineConfig.modelName || ''}`
-        : engineHealth?.endpointReachable && effectiveHasApiKey
-          ? `Provider Limit · ${providerLabel} · ${engineConfig.modelName || ''}`
-          : `Disconnected · ${providerLabel} · ${engineConfig.modelName || ''}`
-      : 'Offline Mode';
+  const engineLabel = providersOverview?.fallbackActive
+    ? `Fallback Active · Groq Free · ${providersOverview.activeModelName}`
+    : engineHealth?.connected
+      ? `Connected · ${providerLabel} · ${engineConfig?.modelName || ''}`
+      : engineConfig?.adapter && engineConfig.adapter !== 'unconfigured'
+        ? engineConfig.requiresApiKey && !effectiveHasApiKey
+          ? `Needs ${engineConfig.envVarName || 'Token'} · ${providerLabel} · ${engineConfig.modelName || ''}`
+          : engineHealth?.endpointReachable && effectiveHasApiKey
+            ? `Provider Limit · ${providerLabel} · ${engineConfig.modelName || ''}`
+            : `Disconnected · ${providerLabel} · ${engineConfig.modelName || ''}`
+        : 'Offline Mode';
 
   const roleLabel = currentUser.isSuperAdmin
     ? 'Super Admin'
@@ -745,9 +772,10 @@ export default function App() {
                   onRefreshHealth={() =>
                     void api
                       .checkEngineHealth({ force: true })
-                      .then((res) => setEngineHealth(res))
+                      .then((res) => handleHealthUpdated(res))
                       .catch(() => {})
                   }
+                  onProviderActivity={() => void refreshProviders()}
                 />
               )}
               {activeTab === 'memory' && (
@@ -784,6 +812,7 @@ export default function App() {
                 <EngineView
                   config={engineConfig}
                   health={engineHealth}
+                  providers={providersOverview}
                   onConfigUpdated={(cfg) => {
                     setEngineConfig({
                       ...cfg,
@@ -792,8 +821,10 @@ export default function App() {
                       maintenanceMode: engineConfig?.maintenanceMode ?? false,
                     });
                     handleDataChanged();
+                    void refreshProviders();
                   }}
                   onHealthUpdated={handleHealthUpdated}
+                  onProvidersUpdated={setProvidersOverview}
                 />
               )}
             </main>

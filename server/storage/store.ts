@@ -87,17 +87,17 @@ function defaultEngineConfig(): EngineConfigStored {
     modelName =
       adapter === 'openrouter_free'
         ? 'nvidia/nemotron-3.5-lightning:free'
-        : adapter === 'groq_free'
-          ? 'qwen/qwen3-32b'
-          : adapter === 'huggingface'
-            ? 'Qwen/Qwen3-Coder-Next'
-            : '';
+        : adapter === 'huggingface'
+          ? 'Qwen/Qwen3-Coder-Next'
+          : '';
   }
 
   return {
     adapter,
     endpoint,
     modelName,
+    groqFallbackEnabled: true,
+    groqModelName: (process.env.GROQ_MODEL || '').trim(),
     systemPrompt: DEFAULT_SYSTEM_PROMPT,
     maxContextTokens: 16384,
     ragEnabledByDefault: true,
@@ -375,6 +375,10 @@ export class JsonFileStorage implements StorageAdapter {
       adapter: resolvedAdapter,
       endpoint: typeof raw.endpoint === 'string' ? raw.endpoint : defaults.endpoint,
       modelName: needsModelUpgrade ? 'nvidia/nemotron-3.5-lightning:free' : rawModelName,
+      groqFallbackEnabled:
+        typeof raw.groqFallbackEnabled === 'boolean' ? raw.groqFallbackEnabled : true,
+      groqModelName:
+        typeof raw.groqModelName === 'string' ? raw.groqModelName.trim() : defaults.groqModelName,
       systemPrompt: needsPromptUpgrade ? DEFAULT_SYSTEM_PROMPT : rawPrompt,
       maxContextTokens: typeof raw.maxContextTokens === 'number' ? raw.maxContextTokens : defaults.maxContextTokens,
       ragEnabledByDefault: typeof raw.ragEnabledByDefault === 'boolean' ? raw.ragEnabledByDefault : true,

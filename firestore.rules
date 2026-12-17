@@ -205,6 +205,8 @@ service cloud.firestore {
           'adapter',
           'endpoint',
           'modelName',
+          'groqFallbackEnabled',
+          'groqModelName',
           'systemPrompt',
           'maxContextTokens',
           'ragEnabledByDefault',
@@ -233,6 +235,8 @@ service cloud.firestore {
         && data.endpoint.size() <= 400
         && data.modelName is string
         && data.modelName.size() <= 180
+        && (!('groqFallbackEnabled' in data) || data.groqFallbackEnabled is bool)
+        && (!('groqModelName' in data) || (data.groqModelName is string && data.groqModelName.size() <= 180))
         && data.systemPrompt is string
         && data.systemPrompt.size() >= 1
         && data.systemPrompt.size() <= 6000

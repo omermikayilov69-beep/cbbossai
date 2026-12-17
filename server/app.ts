@@ -4,7 +4,11 @@ import express from 'express';
 import { z } from 'zod';
 import {
   getModelAdapter,
+  getProvidersOverview,
   listAdapterMetadata,
+  runInferenceWithFallback,
+  testProviderConnections,
+  updateCachedProviderHealth,
   type InferenceMessage,
 } from './engine/ModelAdapter.ts';
 import {
@@ -292,6 +296,8 @@ export function createApiApp(): express.Express {
           adapter: remote.adapter,
           endpoint: remote.endpoint,
           modelName: remote.modelName,
+          groqFallbackEnabled: remote.groqFallbackEnabled !== false,
+          groqModelName: remote.groqModelName ?? '',
           systemPrompt: remote.systemPrompt || localEngine.systemPrompt,
           maxContextTokens: remote.maxContextTokens,
           ragEnabledByDefault: remote.ragEnabledByDefault,
@@ -616,6 +622,8 @@ export function createApiApp(): express.Express {
     adapter: ADAPTER_ENUM,
     endpoint: z.string().max(400),
     modelName: z.string().max(180),
+    groqFallbackEnabled: z.boolean().optional(),
+    groqModelName: z.string().max(180).optional(),
     systemPrompt: z.string().min(1).max(6000),
     maxContextTokens: z.number().int().min(512).max(262144),
     ragEnabledByDefault: z.boolean(),
@@ -648,11 +656,25 @@ export function createApiApp(): express.Express {
       return;
     }
 
+    const groqPolicy = validateFreeTierPolicy('groq_free', input.groqModelName ?? '');
+    if (!groqPolicy.ok) {
+      res.status(400).json({ error: groqPolicy.error });
+      return;
+    }
+
     const { engine: prev, security: prevSec } = await resolveSystemConfig(req.authUser!.idToken);
     const nextEngine: EngineConfigStored = {
       adapter: input.adapter,
       endpoint: urlCheck.normalized ?? '',
       modelName: input.modelName.trim(),
+      groqFallbackEnabled:
+        typeof input.groqFallbackEnabled === 'boolean'
+          ? input.groqFallbackEnabled
+          : prev.groqFallbackEnabled !== false,
+      groqModelName:
+        typeof input.groqModelName === 'string'
+          ? input.groqModelName.trim()
+          : prev.groqModelName ?? '',
       systemPrompt: input.systemPrompt.trim(),
       maxContextTokens: input.maxContextTokens,
       ragEnabledByDefault: input.ragEnabledByDefault,
@@ -744,6 +766,7 @@ export function createApiApp(): express.Express {
       const result = await adapter.healthCheck(candidate, {
         force: Boolean(override.data.force),
       });
+      updateCachedProviderHealth(result);
       res.json(result);
     } catch (err) {
       const spec = getAdapterSecretSpec(candidate.adapter);
@@ -768,6 +791,65 @@ export function createApiApp(): express.Express {
 
   app.all('/api/engine/health', (_req, res) => {
     res.status(405).json({ error: 'Method not allowed. Use POST /api/engine/health.' });
+  });
+
+  app.get('/api/engine/providers', authenticate, requireVerifiedToken, async (req, res) => {
+    try {
+      const { engine } = await resolveSystemConfig(req.authUser!.idToken);
+      res.json({ providers: getProvidersOverview(engine) });
+    } catch (err) {
+      sendRouteError(res, err, 'Failed to load provider status.');
+    }
+  });
+
+  app.post('/api/engine/providers/test', authenticate, requireVerifiedToken, async (req, res) => {
+    const { engine, security } = await resolveSystemConfig(req.authUser!.idToken);
+    const rate = checkUserRateLimit(`health:${req.authUser!.uid}`, Math.max(security.rateLimitPerMinute, 30));
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: `Provider probe rate limit exceeded. Wait ${rate.retryAfterSec}s.`,
+      });
+      return;
+    }
+
+    const parsed = z
+      .object({
+        provider: z.enum(['openrouter', 'groq', 'all']).default('all'),
+        openrouterEndpoint: z.string().max(400).optional(),
+        openrouterModel: z.string().max(180).optional(),
+        groqModel: z.string().max(180).optional(),
+        force: z.boolean().optional(),
+      })
+      .safeParse(req.body ?? {});
+
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid provider test request.' });
+      return;
+    }
+
+    const hasCustomProbe =
+      typeof parsed.data.openrouterEndpoint === 'string' ||
+      typeof parsed.data.openrouterModel === 'string' ||
+      typeof parsed.data.groqModel === 'string';
+
+    if (hasCustomProbe && !req.authUser!.isSuperAdmin) {
+      res.status(403).json({
+        error: 'Only the Super Admin can probe custom model overrides.',
+      });
+      return;
+    }
+
+    try {
+      const result = await testProviderConnections(engine, parsed.data.provider, {
+        openrouterEndpoint: parsed.data.openrouterEndpoint,
+        openrouterModel: parsed.data.openrouterModel,
+        groqModel: parsed.data.groqModel,
+        force: parsed.data.force ?? true,
+      });
+      res.json({ providers: result.overview, tested: result.tested });
+    } catch (err) {
+      sendRouteError(res, err, 'Failed to test provider connection.');
+    }
   });
 
   // ---------------------------------------------------------------------------
@@ -1452,6 +1534,10 @@ export function createApiApp(): express.Express {
 
     const adapter = getModelAdapter(config.adapter);
     let accumulated = '';
+    let usedAdapter = config.adapter;
+    let usedModelName = config.modelName || 'cbboss-default';
+    let fallbackUsed = false;
+    let fallbackReason: string | undefined;
     const requestStarted = Date.now();
     const keepaliveTimer = setInterval(() => {
       if (!res.writableEnded && !res.destroyed) {
@@ -1465,18 +1551,36 @@ export function createApiApp(): express.Express {
         timeoutMs: Math.min(Math.max(config.timeoutMs, 15000), 90000),
       };
 
-      await adapter.streamChat(boundedConfig, {
+      const inferenceResult = await runInferenceWithFallback(boundedConfig, {
         messages: inferenceMessages,
+        stream: true,
         signal: abortController.signal,
+        onFallback: (info) => {
+          usedAdapter = info.toAdapter;
+          usedModelName = info.toModelName;
+          fallbackUsed = true;
+          fallbackReason = info.reason;
+          sendEvent('provider', {
+            adapter: info.toAdapter,
+            modelName: info.toModelName,
+            fallbackUsed: true,
+            reason: info.reason,
+          });
+        },
         onToken: (token) => {
           accumulated += token;
           sendEvent('token', { token });
         },
       });
 
+      usedAdapter = inferenceResult.activeAdapter;
+      usedModelName = inferenceResult.activeModelName;
+      fallbackUsed = inferenceResult.fallbackUsed;
+      fallbackReason = inferenceResult.fallbackReason;
+
       if (!accumulated.trim()) {
         throw new Error(
-          `${adapter.label} returned an empty response for "${config.modelName || 'default'}".`
+          `${adapter.label} returned an empty response for "${usedModelName}".`
         );
       }
 
@@ -1547,11 +1651,21 @@ export function createApiApp(): express.Express {
 
           let repairedText = '';
           try {
-            const repairConfig: EngineConfigStored = {
-              ...config,
-              timeoutMs: Math.min(20_000, remainingBudgetMs - 10_000),
-            };
-            await adapter.streamChat(repairConfig, {
+            const repairConfig: EngineConfigStored =
+              usedAdapter === 'groq_free'
+                ? {
+                    ...config,
+                    adapter: 'groq_free',
+                    endpoint: 'https://api.groq.com/openai/v1',
+                    modelName: usedModelName,
+                    timeoutMs: Math.min(20_000, remainingBudgetMs - 10_000),
+                  }
+                : {
+                    ...config,
+                    timeoutMs: Math.min(20_000, remainingBudgetMs - 10_000),
+                  };
+
+            const repairResult = await runInferenceWithFallback(repairConfig, {
               messages: [
                 ...inferenceMessages,
                 { role: 'assistant', content: accumulated },
@@ -1560,12 +1674,20 @@ export function createApiApp(): express.Express {
                   content: `Automated CBBOSS static code review found syntax errors in your previous response:\n\n${errorReport}\n\nFix those syntax errors and return the complete, corrected scripts and explanation.`,
                 },
               ],
+              stream: true,
               signal: abortController.signal,
               onToken: (token) => {
                 repairedText += token;
                 sendEvent('token', { token });
               },
             });
+
+            if (repairResult.fallbackUsed) {
+              usedAdapter = repairResult.activeAdapter;
+              usedModelName = repairResult.activeModelName;
+              fallbackUsed = true;
+              fallbackReason = repairResult.fallbackReason;
+            }
 
             if (repairedText.trim().length > 0 && repairedText.includes('```')) {
               accumulated = repairedText;
@@ -1598,8 +1720,8 @@ export function createApiApp(): express.Express {
         content: accumulated || '(The connected model server returned an empty response.)',
         createdAt: new Date().toISOString(),
         mode: activeMode,
-        adapter: config.adapter,
-        modelName: config.modelName || 'cbboss-default',
+        adapter: usedAdapter,
+        modelName: usedModelName || 'cbboss-default',
         retrievedChunks: retrievedChunks.length > 0 ? retrievedChunks : undefined,
         codeVerification,
       };
@@ -1618,8 +1740,8 @@ export function createApiApp(): express.Express {
           recordAiUsageInFirestore(idToken, {
             userId: uid,
             userEmail: req.authUser!.email,
-            adapter: config.adapter,
-            modelName: config.modelName || 'cbboss-default',
+            adapter: usedAdapter,
+            modelName: usedModelName || 'cbboss-default',
             mode: activeMode,
             success: true,
             latencyMs: Date.now() - requestStarted,
@@ -1649,6 +1771,12 @@ export function createApiApp(): express.Express {
         message: assistantMsg,
         conversation: conv,
         savedMemories,
+        provider: {
+          adapter: usedAdapter,
+          modelName: usedModelName,
+          fallbackUsed,
+          reason: fallbackReason,
+        },
       });
     } catch (err) {
       if (abortController.signal.aborted && clientDisconnected && !budgetExceeded) {
@@ -1659,8 +1787,8 @@ export function createApiApp(): express.Express {
             content: `${accumulated}\n\n*(Generation stopped)*`,
             createdAt: new Date().toISOString(),
             mode: activeMode,
-            adapter: config.adapter,
-            modelName: config.modelName,
+            adapter: usedAdapter,
+            modelName: usedModelName,
             retrievedChunks: retrievedChunks.length > 0 ? retrievedChunks : undefined,
           };
           conv.messages.push(partialMsg);
@@ -1674,7 +1802,7 @@ export function createApiApp(): express.Express {
       }
 
       const rawDetail = budgetExceeded
-        ? `Upstream model "${config.modelName || adapter.label}" exceeded the 110s server streaming deadline and was stopped cleanly.`
+        ? `Upstream model "${usedModelName || adapter.label}" exceeded the 110s server streaming deadline and was stopped cleanly.`
         : err instanceof Error
           ? err.message
           : 'Model server request failed.';
@@ -1697,8 +1825,8 @@ export function createApiApp(): express.Express {
             : detail,
         createdAt: new Date().toISOString(),
         mode: activeMode,
-        adapter: config.adapter,
-        modelName: config.modelName,
+        adapter: usedAdapter,
+        modelName: usedModelName,
         retrievedChunks: retrievedChunks.length > 0 ? retrievedChunks : undefined,
         assembledPromptPreview: promptPreview,
       };
@@ -1712,8 +1840,8 @@ export function createApiApp(): express.Express {
           recordAiUsageInFirestore(idToken, {
             userId: uid,
             userEmail: req.authUser!.email,
-            adapter: config.adapter,
-            modelName: config.modelName || 'cbboss-default',
+            adapter: usedAdapter,
+            modelName: usedModelName || 'cbboss-default',
             mode: activeMode,
             success: false,
             latencyMs: Date.now() - requestStarted,
@@ -1729,6 +1857,192 @@ export function createApiApp(): express.Express {
       if (!res.writableEnded) {
         res.end();
       }
+    }
+  });
+
+  // Non-Streaming Chat Completion Endpoint (with identical Auth, Memory, RAG & OpenRouter->Groq fallback)
+  app.post('/api/chat/complete', authenticate, requireVerifiedToken, async (req, res) => {
+    const idToken = req.authUser!.idToken!;
+    const uid = req.authUser!.uid;
+    const { engine: config, security } = await resolveSystemConfig(idToken);
+
+    if (security.maintenanceMode && !req.authUser!.isSuperAdmin) {
+      res.status(503).json({
+        error: 'CBBOSS AI is currently in maintenance mode. Please try again shortly.',
+      });
+      return;
+    }
+
+    const rate = checkUserRateLimit(`chat:${uid}`, security.rateLimitPerMinute);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: `Rate limit exceeded (${rate.limit} requests/min). Please wait ${rate.retryAfterSec}s before sending another prompt.`,
+      });
+      return;
+    }
+
+    const parsed = chatStreamSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid chat request.' });
+      return;
+    }
+
+    const {
+      conversationId,
+      message,
+      mode: reqMode,
+      ragEnabled: reqRag,
+      ragDomain,
+      attachments = [],
+    } = parsed.data;
+
+    for (const att of attachments) {
+      const check = validateChatAttachment(att);
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+    }
+
+    const effectivePrompt = message.trim();
+    if (!effectivePrompt && attachments.length === 0) {
+      res.status(400).json({ error: 'Message cannot be empty.' });
+      return;
+    }
+
+    try {
+      const [conv, memorySettings, allUserMemories] = await Promise.all([
+        getUserConversationFromFirestore(idToken, uid, conversationId),
+        getUserMemorySettingsFromFirestore(idToken, uid).catch(() => ({
+          memoryEnabled: true,
+          updatedAt: '',
+        })),
+        listUserMemoriesFromFirestore(idToken, uid).catch(() => [] as UserMemory[]),
+      ]);
+
+      if (!conv) {
+        res.status(404).json({ error: 'Conversation not found.' });
+        return;
+      }
+
+      const activeMode: AssistantMode = reqMode ?? conv.mode;
+      const activeRag: boolean = typeof reqRag === 'boolean' ? reqRag : conv.ragEnabled;
+      const userMsg: ChatMessage = {
+        id: `msg_${crypto.randomUUID().slice(0, 12)}`,
+        role: 'user',
+        content: effectivePrompt,
+        createdAt: new Date().toISOString(),
+        mode: activeMode,
+        attachments: attachments.length > 0 ? attachments : undefined,
+      };
+      conv.messages.push(userMsg);
+      if (
+        conv.messages.filter((m) => m.role === 'user').length === 1 &&
+        conv.title === 'New Conversation'
+      ) {
+        conv.title = deriveTitle(effectivePrompt || attachments[0]?.name || 'New Conversation');
+      }
+      await appendConversationMessageInFirestore(idToken, uid, conversationId, userMsg, {
+        title: conv.title,
+        mode: activeMode,
+        ragEnabled: activeRag,
+        messageCount: conv.messages.length,
+      });
+
+      const retrievedChunks = activeRag
+        ? retrieveKnowledge(storage.getKnowledgeDocs(), effectivePrompt, {
+            topK: config.ragTopK,
+            domain: ragDomain ?? 'all',
+          })
+        : [];
+      const recalledMemories =
+        memorySettings.memoryEnabled && allUserMemories.length > 0
+          ? retrieveRelevantMemories(allUserMemories, effectivePrompt, {
+              mode: activeMode,
+              topK: 5,
+            })
+          : [];
+
+      const systemParts: string[] = [
+        buildModeSystemInstruction(config.systemPrompt, activeMode),
+      ];
+      const memoryBlock = formatMemoryContextBlock(recalledMemories);
+      if (memoryBlock) systemParts.push(memoryBlock);
+      if (retrievedChunks.length > 0) systemParts.push(formatRagContextBlock(retrievedChunks));
+
+      const inferenceMessages: InferenceMessage[] = [
+        { role: 'system', content: systemParts.join('\n\n') },
+        ...conv.messages
+          .filter((m) => m.role === 'user' || m.role === 'assistant')
+          .slice(-20)
+          .map((m) => ({
+            role: (m.role === 'assistant' ? 'assistant' : 'user') as 'assistant' | 'user',
+            content: m.content,
+          })),
+      ];
+
+      const requestStarted = Date.now();
+      const boundedConfig: EngineConfigStored = {
+        ...config,
+        timeoutMs: Math.min(Math.max(config.timeoutMs, 15000), 90000),
+      };
+
+      const result = await runInferenceWithFallback(boundedConfig, {
+        messages: inferenceMessages,
+        stream: false,
+      });
+
+      const assistantMsg: ChatMessage = {
+        id: `msg_${crypto.randomUUID().slice(0, 12)}`,
+        role: 'assistant',
+        content: result.text,
+        createdAt: new Date().toISOString(),
+        mode: activeMode,
+        adapter: result.activeAdapter,
+        modelName: result.activeModelName,
+        retrievedChunks: retrievedChunks.length > 0 ? retrievedChunks : undefined,
+      };
+      conv.messages.push(assistantMsg);
+
+      const memoryCandidates = memorySettings.memoryEnabled
+        ? extractCandidateMemories(effectivePrompt, result.text, allUserMemories)
+        : [];
+
+      await Promise.allSettled([
+        appendConversationMessageInFirestore(idToken, uid, conversationId, assistantMsg, {
+          messageCount: conv.messages.length,
+        }),
+        recordAiUsageInFirestore(idToken, {
+          userId: uid,
+          userEmail: req.authUser!.email,
+          adapter: result.activeAdapter,
+          modelName: result.activeModelName,
+          mode: activeMode,
+          success: true,
+          latencyMs: Date.now() - requestStarted,
+        }),
+        ...memoryCandidates.map((cand) =>
+          createUserMemoryInFirestore(idToken, uid, {
+            content: cand.content,
+            category: cand.category,
+            source: 'auto',
+            keywords: cand.keywords,
+          })
+        ),
+      ]);
+
+      res.json({
+        message: assistantMsg,
+        conversation: conv,
+        provider: {
+          adapter: result.activeAdapter,
+          modelName: result.activeModelName,
+          fallbackUsed: result.fallbackUsed,
+          reason: result.fallbackReason,
+        },
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Failed to generate completion.');
     }
   });
 
@@ -2467,11 +2781,25 @@ export function createApiApp(): express.Express {
       return;
     }
 
+    const groqPolicy = validateFreeTierPolicy('groq_free', input.groqModelName ?? '');
+    if (!groqPolicy.ok) {
+      res.status(400).json({ error: groqPolicy.error });
+      return;
+    }
+
     const { engine: prev, security: prevSec } = await resolveSystemConfig(req.authUser!.idToken);
     const nextEngine: EngineConfigStored = {
       adapter: input.adapter,
       endpoint: urlCheck.normalized ?? '',
       modelName: input.modelName.trim(),
+      groqFallbackEnabled:
+        typeof input.groqFallbackEnabled === 'boolean'
+          ? input.groqFallbackEnabled
+          : prev.groqFallbackEnabled !== false,
+      groqModelName:
+        typeof input.groqModelName === 'string'
+          ? input.groqModelName.trim()
+          : prev.groqModelName ?? '',
       systemPrompt: input.systemPrompt.trim(),
       maxContextTokens: input.maxContextTokens,
       ragEnabledByDefault: input.ragEnabledByDefault,

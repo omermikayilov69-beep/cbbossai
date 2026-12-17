@@ -512,6 +512,9 @@ export async function getSystemConfigFromFirestore(
     adapter: String(f.adapter || 'openrouter_free') as AdapterKind,
     endpoint: String(f.endpoint || 'https://openrouter.ai/api/v1'),
     modelName: String(f.modelName || 'nvidia/nemotron-3.5-lightning:free'),
+    groqFallbackEnabled:
+      typeof f.groqFallbackEnabled === 'boolean' ? f.groqFallbackEnabled : true,
+    groqModelName: typeof f.groqModelName === 'string' ? f.groqModelName.trim() : '',
     systemPrompt: String(f.systemPrompt || ''),
     maxContextTokens: typeof f.maxContextTokens === 'number' ? f.maxContextTokens : 16384,
     ragEnabledByDefault: typeof f.ragEnabledByDefault === 'boolean' ? f.ragEnabledByDefault : true,
@@ -544,6 +547,8 @@ export async function saveSystemConfigToFirestore(
             adapter: config.adapter,
             endpoint: config.endpoint,
             modelName: config.modelName,
+            groqFallbackEnabled: config.groqFallbackEnabled !== false,
+            groqModelName: (config.groqModelName ?? '').trim(),
             systemPrompt: config.systemPrompt,
             maxContextTokens: config.maxContextTokens,
             ragEnabledByDefault: config.ragEnabledByDefault,
@@ -564,6 +569,8 @@ export async function saveSystemConfigToFirestore(
   );
   const saved: StoredSystemConfigWithSecurity = {
     ...config,
+    groqFallbackEnabled: config.groqFallbackEnabled !== false,
+    groqModelName: (config.groqModelName ?? '').trim(),
     updatedBy: uid,
     updatedAt: new Date().toISOString(),
   };

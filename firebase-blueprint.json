@@ -187,6 +187,13 @@
           "type": "string",
           "maxLength": 180
         },
+        "groqFallbackEnabled": {
+          "type": "boolean"
+        },
+        "groqModelName": {
+          "type": "string",
+          "maxLength": 180
+        },
         "systemPrompt": {
           "type": "string",
           "minLength": 1,

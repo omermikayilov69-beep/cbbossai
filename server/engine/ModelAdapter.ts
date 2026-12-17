@@ -3,6 +3,8 @@ import type {
   AdapterKind,
   EngineConfigStored,
   EngineHealthResult,
+  EngineProvidersOverview,
+  ProviderConnectionStatus,
 } from '../../src/shared/types.ts';
 import {
   getAdapterSecretSpec,
@@ -10,6 +12,9 @@ import {
   validateFreeTierPolicy,
   validateModelEndpoint,
 } from './security.ts';
+
+export const OPENROUTER_DEFAULT_ENDPOINT = 'https://openrouter.ai/api/v1';
+export const GROQ_OPENAI_BASE_URL = 'https://api.groq.com/openai/v1';
 
 export interface InferenceMessage {
   role: 'system' | 'user' | 'assistant';
@@ -22,6 +27,11 @@ export interface StreamInferenceOptions {
   onToken: (token: string) => void;
 }
 
+export interface CompleteInferenceOptions {
+  messages: InferenceMessage[];
+  signal?: AbortSignal;
+}
+
 export interface HealthCheckOptions {
   force?: boolean;
 }
@@ -31,6 +41,36 @@ export interface ModelAdapter {
   readonly label: string;
   healthCheck(config: EngineConfigStored, options?: HealthCheckOptions): Promise<EngineHealthResult>;
   streamChat(config: EngineConfigStored, options: StreamInferenceOptions): Promise<string>;
+  completeChat(config: EngineConfigStored, options: CompleteInferenceOptions): Promise<string>;
+}
+
+export class ProviderHttpError extends Error {
+  readonly status: number;
+  readonly adapter: AdapterKind;
+  readonly modelName: string;
+  readonly retryableForFallback: boolean;
+  readonly emittedTokens: boolean;
+
+  constructor(options: {
+    message: string;
+    status: number;
+    adapter: AdapterKind;
+    modelName: string;
+    emittedTokens?: boolean;
+  }) {
+    super(options.message);
+    this.name = 'ProviderHttpError';
+    this.status = options.status;
+    this.adapter = options.adapter;
+    this.modelName = options.modelName;
+    this.emittedTokens = Boolean(options.emittedTokens);
+    this.retryableForFallback =
+      !this.emittedTokens &&
+      (options.status === 429 ||
+        options.status === 502 ||
+        options.status === 503 ||
+        options.status === 504);
+  }
 }
 
 function buildHeaders(
@@ -332,6 +372,10 @@ class UnconfiguredAdapter implements ModelAdapter {
   async streamChat(): Promise<string> {
     throw new Error('ENGINE_UNCONFIGURED');
   }
+
+  async completeChat(): Promise<string> {
+    throw new Error('ENGINE_UNCONFIGURED');
+  }
 }
 
 class OllamaAdapter implements ModelAdapter {
@@ -516,6 +560,43 @@ class OllamaAdapter implements ModelAdapter {
       streamCtx.dispose();
     }
   }
+
+  async completeChat(config: EngineConfigStored, options: CompleteInferenceOptions): Promise<string> {
+    const check = validateModelEndpoint(config.endpoint);
+    if (!check.ok || !check.normalized || !config.modelName.trim()) {
+      throw new Error('ENGINE_UNCONFIGURED');
+    }
+    const res = await fetchWithTimeout(
+      `${check.normalized}/api/chat`,
+      {
+        method: 'POST',
+        headers: buildHeaders(config),
+        body: JSON.stringify({
+          model: config.modelName.trim(),
+          messages: options.messages,
+          stream: false,
+          options: { num_ctx: config.maxContextTokens },
+        }),
+      },
+      Math.min(config.timeoutMs, 60000),
+      options.signal
+    );
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      throw new ProviderHttpError({
+        message: formatUpstreamHttpError(this.label, res.status, detail, 'CBBOSS_MODEL_API_KEY'),
+        status: res.status,
+        adapter: this.kind,
+        modelName: config.modelName.trim(),
+      });
+    }
+    const payload = (await res.json().catch(() => null)) as {
+      message?: { content?: string };
+      error?: string;
+    } | null;
+    if (payload?.error) throw new Error(payload.error);
+    return payload?.message?.content ?? '';
+  }
 }
 
 const PROBE_CACHE_TTL_MS = 3 * 60 * 1000;
@@ -523,6 +604,167 @@ const inferenceProbeCache = new Map<
   string,
   { checkedAtMs: number; ok: boolean; latencyMs: number; message?: string }
 >();
+
+const GROQ_MODELS_CACHE_TTL_MS = 5 * 60 * 1000;
+let groqModelsCache: {
+  tokenDigest: string;
+  endpoint: string;
+  checkedAtMs: number;
+  models: string[];
+} | null = null;
+
+function filterChatCapableGroqModels(models: string[]): string[] {
+  const filtered = models.filter(
+    (id) =>
+      !/^(whisper|distil-whisper|playai|canopylabs\/orpheus)|-(tts|guard|safeguard)|\/(prompt-guard|llama-guard)/i.test(
+        id
+      )
+  );
+  return filtered.length > 0 ? filtered : models;
+}
+
+function rankGroqChatModels(models: string[]): string[] {
+  const score = (id: string): number => {
+    let s = 0;
+    if (/versatile|instruct|coder|qwen|gpt-oss|llama-3\.3|70b|120b/i.test(id)) s += 30;
+    if (/instant|32b|8b/i.test(id)) s += 10;
+    if (/preview|tool-use|vision|guard/i.test(id)) s -= 15;
+    return s;
+  };
+  return [...models].sort((a, b) => score(b) - score(a));
+}
+
+export function pickVerifiedGroqModel(
+  availableModels: string[],
+  preferredModel?: string
+): { model: string; matchedPreference: boolean } {
+  const trimmedPref = (preferredModel || '').trim();
+  if (trimmedPref && availableModels.includes(trimmedPref)) {
+    return { model: trimmedPref, matchedPreference: true };
+  }
+  const ranked = rankGroqChatModels(availableModels);
+  return {
+    model: ranked[0] ?? '',
+    matchedPreference: !trimmedPref,
+  };
+}
+
+export async function fetchVerifiedGroqModels(options?: {
+  endpoint?: string;
+  force?: boolean;
+  signal?: AbortSignal;
+}): Promise<{
+  ok: boolean;
+  hasApiKey: boolean;
+  models: string[];
+  latencyMs: number | null;
+  status?: number;
+  message: string;
+}> {
+  const token = resolveAdapterApiKey('groq_free');
+  if (!token) {
+    return {
+      ok: false,
+      hasApiKey: false,
+      models: [],
+      latencyMs: null,
+      message: 'GROQ_API_KEY is not configured in server environment variables.',
+    };
+  }
+
+  const endpointCheck = validateModelEndpoint(options?.endpoint || GROQ_OPENAI_BASE_URL);
+  const normalizedEndpoint =
+    endpointCheck.ok && endpointCheck.normalized ? endpointCheck.normalized : GROQ_OPENAI_BASE_URL;
+  const base = normalizedEndpoint.replace(/\/v1$/, '');
+  const tokenDigest = crypto.createHash('sha256').update(token).digest('hex').slice(0, 12);
+
+  if (
+    !options?.force &&
+    groqModelsCache &&
+    groqModelsCache.tokenDigest === tokenDigest &&
+    groqModelsCache.endpoint === base &&
+    Date.now() - groqModelsCache.checkedAtMs < GROQ_MODELS_CACHE_TTL_MS &&
+    groqModelsCache.models.length > 0
+  ) {
+    return {
+      ok: true,
+      hasApiKey: true,
+      models: groqModelsCache.models,
+      latencyMs: 0,
+      message: `Loaded ${groqModelsCache.models.length} verified Groq models (cached).`,
+    };
+  }
+
+  const started = Date.now();
+  try {
+    const res = await fetchWithTimeout(
+      `${base}/v1/models`,
+      {
+        method: 'GET',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+      },
+      7000,
+      options?.signal
+    );
+    const latencyMs = Date.now() - started;
+
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      return {
+        ok: false,
+        hasApiKey: true,
+        models: [],
+        latencyMs,
+        status: res.status,
+        message: formatUpstreamHttpError('Groq Free Tier', res.status, detail, 'GROQ_API_KEY'),
+      };
+    }
+
+    const payload = (await res.json().catch(() => ({}))) as {
+      data?: Array<{ id?: string; active?: boolean }>;
+    };
+    const rawActive = (payload.data || [])
+      .filter((m) => Boolean(m.id) && m.active !== false)
+      .map((m) => String(m.id));
+    const models = filterChatCapableGroqModels(Array.from(new Set(rawActive)));
+
+    if (models.length === 0) {
+      return {
+        ok: false,
+        hasApiKey: true,
+        models: [],
+        latencyMs,
+        message: 'Groq /v1/models returned no active chat models for this account.',
+      };
+    }
+
+    groqModelsCache = {
+      tokenDigest,
+      endpoint: base,
+      checkedAtMs: Date.now(),
+      models,
+    };
+
+    return {
+      ok: true,
+      hasApiKey: true,
+      models,
+      latencyMs,
+      message: `Verified ${models.length} active Groq models.`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      hasApiKey: true,
+      models: [],
+      latencyMs: Date.now() - started,
+      message: formatConnectionError(err, `${base}/v1/models`),
+    };
+  }
+}
 
 class OpenAICompatAdapter implements ModelAdapter {
   readonly kind: AdapterKind;
@@ -692,10 +934,12 @@ class OpenAICompatAdapter implements ModelAdapter {
         };
       }
 
-      const payload = (await res.json().catch(() => ({}))) as { data?: Array<{ id?: string }> };
+      const payload = (await res.json().catch(() => ({}))) as {
+        data?: Array<{ id?: string; active?: boolean }>;
+      };
       const remoteModels = (payload.data || [])
-        .map((m) => m.id)
-        .filter((id): id is string => Boolean(id));
+        .filter((m) => Boolean(m.id) && m.active !== false)
+        .map((m) => String(m.id));
 
       let availableModels: string[] = this.recommendedModels;
       if (this.kind === 'openrouter_free') {
@@ -706,6 +950,17 @@ class OpenAICompatAdapter implements ModelAdapter {
             !/lyria|toolcall|lfm-3-1\.7b/i.test(id)
         );
         availableModels = Array.from(new Set([...this.recommendedModels, ...liveFree])).slice(0, 14);
+      } else if (this.kind === 'groq_free') {
+        availableModels = filterChatCapableGroqModels(Array.from(new Set(remoteModels))).slice(0, 20);
+        const token = resolveAdapterApiKey('groq_free');
+        if (token && availableModels.length > 0) {
+          groqModelsCache = {
+            tokenDigest: crypto.createHash('sha256').update(token).digest('hex').slice(0, 12),
+            endpoint: base,
+            checkedAtMs: Date.now(),
+            models: availableModels,
+          };
+        }
       } else if (this.kind === 'huggingface') {
         const liveCoder = remoteModels.filter((id) => /coder|qwen|deepseek/i.test(id));
         availableModels = Array.from(new Set([...this.recommendedModels, ...liveCoder])).slice(0, 14);
@@ -713,7 +968,35 @@ class OpenAICompatAdapter implements ModelAdapter {
         availableModels = Array.from(new Set([...this.recommendedModels, ...remoteModels])).slice(0, 14);
       }
 
-      const policyCheck = validateFreeTierPolicy(this.kind, config.modelName);
+      let effectiveModelName = config.modelName.trim();
+      if (this.kind === 'groq_free') {
+        if (!effectiveModelName) {
+          effectiveModelName = pickVerifiedGroqModel(availableModels).model;
+        } else if (remoteModels.length > 0 && !remoteModels.includes(effectiveModelName)) {
+          return {
+            configured: true,
+            connected: false,
+            endpointReachable: true,
+            hasApiKey,
+            requiresApiKey: spec.requiresApiKey,
+            envVarName: spec.envVarName,
+            adapter: this.kind,
+            endpoint: check.normalized,
+            modelName: effectiveModelName,
+            latencyMs,
+            availableModels,
+            message: `Configured Groq model "${effectiveModelName}" was not found on your Groq account (/v1/models). Select a live model below or clear it to auto-select.`,
+            checkedAt: new Date().toISOString(),
+          };
+        }
+      }
+
+      const effectiveConfig: EngineConfigStored =
+        effectiveModelName === config.modelName
+          ? config
+          : { ...config, modelName: effectiveModelName };
+
+      const policyCheck = validateFreeTierPolicy(this.kind, effectiveModelName);
       if (!policyCheck.ok) {
         return {
           configured: true,
@@ -724,7 +1007,7 @@ class OpenAICompatAdapter implements ModelAdapter {
           envVarName: spec.envVarName,
           adapter: this.kind,
           endpoint: check.normalized,
-          modelName: config.modelName,
+          modelName: effectiveModelName,
           latencyMs,
           availableModels,
           message: policyCheck.error || 'Selected model violates free-tier policy.',
@@ -734,12 +1017,12 @@ class OpenAICompatAdapter implements ModelAdapter {
 
       const ready = !spec.requiresApiKey || hasApiKey;
       const modelFound =
-        !config.modelName ||
+        !effectiveModelName ||
         remoteModels.length === 0 ||
-        remoteModels.includes(config.modelName);
+        remoteModels.includes(effectiveModelName);
 
-      if (ready && spec.requiresApiKey && config.modelName.trim()) {
-        const probe = await this.verifyInferenceCapability(base, config, Boolean(options?.force));
+      if (ready && spec.requiresApiKey && effectiveModelName) {
+        const probe = await this.verifyInferenceCapability(base, effectiveConfig, Boolean(options?.force));
         if (!probe.ok) {
           return {
             configured: true,
@@ -750,12 +1033,12 @@ class OpenAICompatAdapter implements ModelAdapter {
             envVarName: spec.envVarName,
             adapter: this.kind,
             endpoint: check.normalized,
-            modelName: config.modelName,
+            modelName: effectiveModelName,
             latencyMs: probe.latencyMs,
             availableModels,
             message:
               probe.message ||
-              `${this.label} reached ${config.modelName}, but inference probe did not succeed.`,
+              `${this.label} reached ${effectiveModelName}, but inference probe did not succeed.`,
             checkedAt: new Date().toISOString(),
           };
         }
@@ -768,15 +1051,15 @@ class OpenAICompatAdapter implements ModelAdapter {
           envVarName: spec.envVarName,
           adapter: this.kind,
           endpoint: check.normalized,
-          modelName: config.modelName,
+          modelName: effectiveModelName,
           latencyMs: probe.latencyMs,
           availableModels,
-          message: `Connected to ${this.label} · ${config.modelName} verified live (${probe.latencyMs} ms).`,
+          message: `Connected to ${this.label} · ${effectiveModelName} verified live (${probe.latencyMs} ms).`,
           checkedAt: new Date().toISOString(),
         };
       }
 
-      const isReady = ready && Boolean(config.modelName.trim());
+      const isReady = ready && Boolean(effectiveModelName);
 
       return {
         configured: true,
@@ -787,16 +1070,16 @@ class OpenAICompatAdapter implements ModelAdapter {
         envVarName: spec.envVarName,
         adapter: this.kind,
         endpoint: check.normalized,
-        modelName: config.modelName,
+        modelName: effectiveModelName,
         latencyMs,
         availableModels,
-        message: !config.modelName.trim()
-          ? `${this.label} is online (${latencyMs} ms), but no model identifier is selected.`
+        message: !effectiveModelName
+          ? `${this.label} is online (${latencyMs} ms), but no active model is available.`
           : ready
             ? modelFound
-              ? `Connected to ${this.label} · ${config.modelName} is live (${latencyMs} ms).`
-              : `Connected to ${this.label}, but "${config.modelName}" was not listed in the live catalog. Pick a live model below.`
-            : `${this.label} is online (${latencyMs} ms)${modelFound ? ` — ${config.modelName} is listed` : ''}. Add your free ${spec.envVarName} in Vercel Environment Variables or Settings > Secrets to start generating responses.`,
+              ? `Connected to ${this.label} · ${effectiveModelName} is live (${latencyMs} ms).`
+              : `Connected to ${this.label}, but "${effectiveModelName}" was not listed in the live catalog. Pick a live model below.`
+            : `${this.label} is online (${latencyMs} ms)${modelFound ? ` — ${effectiveModelName} is listed` : ''}. Add your free ${spec.envVarName} in Vercel Environment Variables or Settings > Secrets to start generating responses.`,
         checkedAt: new Date().toISOString(),
       };
     } catch (err) {
@@ -871,22 +1154,24 @@ class OpenAICompatAdapter implements ModelAdapter {
   private async fetchNonStreamingCompletion(
     base: string,
     config: EngineConfigStored,
-    options: StreamInferenceOptions,
-    fallbackBudgetMs: number
+    messages: InferenceMessage[],
+    signal: AbortSignal | undefined,
+    fallbackBudgetMs: number,
+    onToken?: (token: string) => void
   ): Promise<string> {
     const policy = validateFreeTierPolicy(this.kind, config.modelName);
     if (!policy.ok) {
       throw new Error(policy.error || 'Blocked non-free model request.');
     }
     const spec = getAdapterSecretSpec(this.kind);
-    const boundedMs = Math.min(Math.max(fallbackBudgetMs, 8000), 25000);
-    const streamCtx = createStreamAbortContext(boundedMs, options.signal);
+    const boundedMs = Math.min(Math.max(fallbackBudgetMs, 8000), 60000);
+    const streamCtx = createStreamAbortContext(boundedMs, signal);
 
     try {
       const { res, preReadErrorDetail } = await this.postChatCompletions(
         base,
         config,
-        options.messages,
+        messages,
         false,
         streamCtx.signal
       );
@@ -894,16 +1179,19 @@ class OpenAICompatAdapter implements ModelAdapter {
 
       if (!res.ok) {
         const detail = preReadErrorDetail ?? (await res.text().catch(() => ''));
-        throw new Error(
-          formatUpstreamHttpError(
+        throw new ProviderHttpError({
+          message: formatUpstreamHttpError(
             this.label,
             res.status,
             detail,
             spec.envVarName,
             config.modelName.trim(),
             this.recommendedModels
-          )
-        );
+          ),
+          status: res.status,
+          adapter: this.kind,
+          modelName: config.modelName.trim(),
+        });
       }
 
       const payload = await res.json().catch(() => null);
@@ -916,12 +1204,12 @@ class OpenAICompatAdapter implements ModelAdapter {
           `${this.label} returned an empty completion for "${config.modelName.trim()}". Try selecting another live model in Engine & Models.`
         );
       }
-      options.onToken(extracted.text);
+      onToken?.(extracted.text);
       return extracted.text;
     } catch (err) {
       if (streamCtx.wasTimedOut()) {
         throw new Error(
-          `${this.label} (${config.modelName.trim()}) fallback request timed out after ${Math.round(boundedMs / 1000)}s. Try switching to "nvidia/nemotron-3.5-lightning:free" or "openrouter/free" in Engine & Models.`
+          `${this.label} (${config.modelName.trim()}) request timed out after ${Math.round(boundedMs / 1000)}s.`
         );
       }
       throw err;
@@ -930,29 +1218,67 @@ class OpenAICompatAdapter implements ModelAdapter {
     }
   }
 
+  private async resolveEffectiveConfig(config: EngineConfigStored): Promise<EngineConfigStored> {
+    if (this.kind === 'groq_free' && !config.modelName.trim()) {
+      const discovery = await fetchVerifiedGroqModels({ endpoint: config.endpoint });
+      if (!discovery.ok || discovery.models.length === 0) {
+        throw new ProviderHttpError({
+          message: discovery.message || 'Unable to verify available models on Groq.',
+          status: discovery.status ?? 503,
+          adapter: 'groq_free',
+          modelName: '',
+        });
+      }
+      const picked = pickVerifiedGroqModel(discovery.models);
+      if (!picked.model) {
+        throw new Error('No active chat model found on Groq /v1/models.');
+      }
+      return { ...config, modelName: picked.model };
+    }
+    return config;
+  }
+
+  async completeChat(config: EngineConfigStored, options: CompleteInferenceOptions): Promise<string> {
+    const resolvedConfig = await this.resolveEffectiveConfig(config);
+    const check = validateModelEndpoint(resolvedConfig.endpoint);
+    if (!check.ok || !check.normalized || !resolvedConfig.modelName.trim()) {
+      throw new Error('ENGINE_UNCONFIGURED');
+    }
+    const base = check.normalized.replace(/\/v1$/, '');
+    return this.fetchNonStreamingCompletion(
+      base,
+      resolvedConfig,
+      options.messages,
+      options.signal,
+      resolvedConfig.timeoutMs
+    );
+  }
+
   async streamChat(config: EngineConfigStored, options: StreamInferenceOptions): Promise<string> {
     const spec = getAdapterSecretSpec(this.kind);
-    const check = validateModelEndpoint(config.endpoint);
-    if (!check.ok || !check.normalized || !config.modelName.trim()) {
+    const resolvedConfig = await this.resolveEffectiveConfig(config);
+    const check = validateModelEndpoint(resolvedConfig.endpoint);
+    if (!check.ok || !check.normalized || !resolvedConfig.modelName.trim()) {
       throw new Error('ENGINE_UNCONFIGURED');
     }
 
-    const policy = validateFreeTierPolicy(this.kind, config.modelName);
+    const policy = validateFreeTierPolicy(this.kind, resolvedConfig.modelName);
     if (!policy.ok) {
       throw new Error(policy.error || 'Blocked non-free model request.');
     }
 
     const base = check.normalized.replace(/\/v1$/, '');
     const startedAt = Date.now();
-    const totalBudgetMs = Math.min(Math.max(config.timeoutMs, 15000), 95000);
+    const totalBudgetMs = Math.min(Math.max(resolvedConfig.timeoutMs, 15000), 95000);
     let streamFailure: Error | null = null;
-    let shouldAllowFallback = false;
+    let shouldAllowSameProviderFallback = false;
+    let emittedTokens = false;
     const streamCtx = createStreamAbortContext(totalBudgetMs, options.signal);
 
     try {
       const { res, preReadErrorDetail } = await this.postChatCompletions(
         base,
-        config,
+        resolvedConfig,
         options.messages,
         true,
         streamCtx.signal
@@ -961,111 +1287,114 @@ class OpenAICompatAdapter implements ModelAdapter {
 
       if (!res.ok) {
         const detail = preReadErrorDetail ?? (await res.text().catch(() => ''));
-        const fatalError = new Error(
-          formatUpstreamHttpError(
+        throw new ProviderHttpError({
+          message: formatUpstreamHttpError(
             this.label,
             res.status,
             detail,
             spec.envVarName,
-            config.modelName.trim(),
+            resolvedConfig.modelName.trim(),
             this.recommendedModels
-          )
-        );
-        // Never retry or fall back on client/auth/quota/rate-limit/missing-model HTTP errors
-        if (res.status >= 400 && res.status < 500) {
-          throw fatalError;
-        }
-        streamFailure = fatalError;
-        shouldAllowFallback = true;
-      } else {
-        const contentType = (res.headers.get('content-type') || '').toLowerCase();
-        if (contentType.includes('application/json')) {
-          const payload = await res.json().catch(() => null);
-          const extracted = extractCompletionTextFromJson(payload);
-          if (extracted.error) {
-            throw new Error(`${this.label} error: ${extracted.error}`);
-          }
-          if (extracted.text.trim()) {
-            streamCtx.markActivity(true);
-            options.onToken(extracted.text);
-            return extracted.text;
-          }
-          shouldAllowFallback = true;
-        } else if (res.body) {
-          const reader = res.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = '';
-          let fullText = '';
+          ),
+          status: res.status,
+          adapter: this.kind,
+          modelName: resolvedConfig.modelName.trim(),
+          emittedTokens: false,
+        });
+      }
 
-          const handleSseLine = (line: string) => {
-            const trimmed = line.trim();
-            if (!trimmed || trimmed.startsWith(':')) return;
-            const raw = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed;
-            if (!raw || raw === '[DONE]') return;
-            const parsed = JSON.parse(raw) as {
-              choices?: Array<{ delta?: { reasoning?: unknown; reasoning_content?: unknown } }>;
-            };
-            const extracted = extractCompletionTextFromJson(parsed);
-            if (extracted.error) {
-              throw new Error(extracted.error);
-            }
-            if (extracted.text) {
-              streamCtx.markActivity(true);
-              fullText += extracted.text;
-              options.onToken(extracted.text);
-            } else {
-              const delta = parsed.choices?.[0]?.delta;
-              if (delta && (delta.reasoning || delta.reasoning_content)) {
-                streamCtx.markActivity(false);
-              }
-            }
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('application/json')) {
+        const payload = await res.json().catch(() => null);
+        const extracted = extractCompletionTextFromJson(payload);
+        if (extracted.error) {
+          throw new Error(`${this.label} error: ${extracted.error}`);
+        }
+        if (extracted.text.trim()) {
+          streamCtx.markActivity(true);
+          emittedTokens = true;
+          options.onToken(extracted.text);
+          return extracted.text;
+        }
+        shouldAllowSameProviderFallback = true;
+      } else if (res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let fullText = '';
+
+        const handleSseLine = (line: string) => {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith(':')) return;
+          const raw = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed;
+          if (!raw || raw === '[DONE]') return;
+          const parsed = JSON.parse(raw) as {
+            choices?: Array<{ delta?: { reasoning?: unknown; reasoning_content?: unknown } }>;
           };
+          const extracted = extractCompletionTextFromJson(parsed);
+          if (extracted.error) {
+            throw new Error(extracted.error);
+          }
+          if (extracted.text) {
+            streamCtx.markActivity(true);
+            emittedTokens = true;
+            fullText += extracted.text;
+            options.onToken(extracted.text);
+          } else {
+            const delta = parsed.choices?.[0]?.delta;
+            if (delta && (delta.reasoning || delta.reasoning_content)) {
+              streamCtx.markActivity(false);
+            }
+          }
+        };
 
-          try {
-            while (true) {
-              const { value, done } = await reader.read();
-              if (done) break;
-              buffer += decoder.decode(value, { stream: true });
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
 
-              const lines = buffer.split(/\r?\n/);
-              buffer = lines.pop() ?? '';
+            const lines = buffer.split(/\r?\n/);
+            buffer = lines.pop() ?? '';
 
-              for (const line of lines) {
-                try {
-                  handleSseLine(line);
-                } catch (parseErr) {
-                  if (parseErr instanceof Error && !parseErr.message.includes('JSON')) {
-                    throw parseErr;
-                  }
+            for (const line of lines) {
+              try {
+                handleSseLine(line);
+              } catch (parseErr) {
+                if (parseErr instanceof Error && !parseErr.message.includes('JSON')) {
+                  throw parseErr;
                 }
               }
             }
+          }
 
-            buffer += decoder.decode();
-            if (buffer.trim()) {
-              for (const line of buffer.split(/\r?\n/)) {
-                try {
-                  handleSseLine(line);
-                } catch (parseErr) {
-                  if (parseErr instanceof Error && !parseErr.message.includes('JSON')) {
-                    throw parseErr;
-                  }
+          buffer += decoder.decode();
+          if (buffer.trim()) {
+            for (const line of buffer.split(/\r?\n/)) {
+              try {
+                handleSseLine(line);
+              } catch (parseErr) {
+                if (parseErr instanceof Error && !parseErr.message.includes('JSON')) {
+                  throw parseErr;
                 }
               }
             }
-          } finally {
-            streamCtx.abort();
-            void reader.cancel().catch(() => {});
           }
-
-          if (fullText.trim().length > 0) {
-            return fullText;
-          }
-          shouldAllowFallback = Date.now() - startedAt < 25000;
+        } finally {
+          streamCtx.abort();
+          void reader.cancel().catch(() => {});
         }
+
+        if (fullText.trim().length > 0) {
+          return fullText;
+        }
+        shouldAllowSameProviderFallback = !emittedTokens && Date.now() - startedAt < 25000;
       }
     } catch (err) {
       if (options.signal?.aborted) {
+        throw err;
+      }
+      if (err instanceof ProviderHttpError) {
         throw err;
       }
       if (streamCtx.wasTimedOut() || (err instanceof Error && err.name === 'AbortError')) {
@@ -1078,16 +1407,20 @@ class OpenAICompatAdapter implements ModelAdapter {
               : why === 'idle'
                 ? 'stream stalled mid-response'
                 : `exceeded ${Math.round(totalBudgetMs / 1000)}s limit`;
-        throw new Error(
-          `${this.label} (${config.modelName.trim()}) timed out (${reasonDetail}). Switch to "nvidia/nemotron-3.5-lightning:free" or "openrouter/free" in Engine & Models for faster free inference.`
-        );
+        throw new ProviderHttpError({
+          message: `${this.label} (${resolvedConfig.modelName.trim()}) timed out (${reasonDetail}).`,
+          status: emittedTokens ? 500 : 504,
+          adapter: this.kind,
+          modelName: resolvedConfig.modelName.trim(),
+          emittedTokens,
+        });
       }
       const msg = err instanceof Error ? err.message : String(err);
-      if (/rejected authentication|HTTP 400|HTTP 401|HTTP 402|HTTP 403|HTTP 404|HTTP 429/.test(msg)) {
+      if (/rejected authentication|HTTP 400|HTTP 401|HTTP 402|HTTP 403|HTTP 404|HTTP 422|HTTP 429/.test(msg)) {
         throw err;
       }
       streamFailure = err instanceof Error ? err : new Error(msg);
-      shouldAllowFallback = Date.now() - startedAt < 25000;
+      shouldAllowSameProviderFallback = !emittedTokens && Date.now() - startedAt < 25000;
     } finally {
       streamCtx.dispose();
     }
@@ -1097,24 +1430,28 @@ class OpenAICompatAdapter implements ModelAdapter {
     }
 
     const remainingMs = totalBudgetMs - (Date.now() - startedAt);
-    if (!shouldAllowFallback || remainingMs < 12000) {
+    if (!shouldAllowSameProviderFallback || remainingMs < 12000) {
       throw (
         streamFailure ??
-        new Error(
-          `${this.label} (${config.modelName.trim()}) returned an empty stream. Try retrying or switching to "nvidia/nemotron-3.5-lightning:free".`
-        )
+        new ProviderHttpError({
+          message: `${this.label} (${resolvedConfig.modelName.trim()}) returned an empty stream.`,
+          status: 502,
+          adapter: this.kind,
+          modelName: resolvedConfig.modelName.trim(),
+          emittedTokens,
+        })
       );
     }
 
-    // Bounded non-streaming fallback only if stream closed quickly with 0 tokens and budget remains
-    try {
-      return await this.fetchNonStreamingCompletion(base, config, options, remainingMs);
-    } catch (fallbackErr) {
-      if (streamFailure && !(fallbackErr instanceof Error && /rejected authentication|HTTP 40[012349]/.test(fallbackErr.message))) {
-        throw fallbackErr instanceof Error ? fallbackErr : streamFailure;
-      }
-      throw fallbackErr;
-    }
+    // Bounded same-provider non-streaming retry only if stream closed quickly with 0 tokens
+    return await this.fetchNonStreamingCompletion(
+      base,
+      resolvedConfig,
+      options.messages,
+      options.signal,
+      remainingMs,
+      options.onToken
+    );
   }
 }
 
@@ -1297,6 +1634,39 @@ class CustomCbbossAdapter implements ModelAdapter {
       streamCtx.dispose();
     }
   }
+
+  async completeChat(config: EngineConfigStored, options: CompleteInferenceOptions): Promise<string> {
+    const check = validateModelEndpoint(config.endpoint);
+    if (!check.ok || !check.normalized) {
+      throw new Error('ENGINE_UNCONFIGURED');
+    }
+    const res = await fetchWithTimeout(
+      `${check.normalized}/v1/infer`,
+      {
+        method: 'POST',
+        headers: buildHeaders(config),
+        body: JSON.stringify({
+          model: config.modelName.trim() || 'cbboss-default',
+          messages: options.messages,
+          max_context_tokens: config.maxContextTokens,
+          stream: false,
+        }),
+      },
+      Math.min(config.timeoutMs, 60000),
+      options.signal
+    );
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      throw new ProviderHttpError({
+        message: formatUpstreamHttpError(this.label, res.status, detail, 'CBBOSS_MODEL_API_KEY'),
+        status: res.status,
+        adapter: this.kind,
+        modelName: config.modelName.trim(),
+      });
+    }
+    const data = (await res.json().catch(() => ({}))) as { text?: string; output?: string };
+    return data.text ?? data.output ?? '';
+  }
 }
 
 // Verified live open-source coding models
@@ -1307,12 +1677,6 @@ const OPENROUTER_FREE_CODING_MODELS = [
   'nvidia/nemotron-3-ultra-550b-a55b:free',
   'recursive/flint-v1.1:free',
   'openrouter/free',
-];
-
-const GROQ_FREE_CODING_MODELS = [
-  'qwen/qwen3-32b',
-  'openai/gpt-oss-120b',
-  'llama-3.3-70b-versatile',
 ];
 
 const HF_CODING_MODELS = [
@@ -1335,7 +1699,7 @@ const REGISTRY: Record<AdapterKind, ModelAdapter> = {
     'groq_free',
     'Groq Free Tier',
     undefined,
-    GROQ_FREE_CODING_MODELS
+    []
   ),
   huggingface: new OpenAICompatAdapter(
     'huggingface',
@@ -1354,7 +1718,440 @@ export function getModelAdapter(kind: AdapterKind): ModelAdapter {
   return REGISTRY[kind] ?? REGISTRY.unconfigured;
 }
 
+// -----------------------------------------------------------------------------
+// Active Provider State, Per-Provider Health Cache & Automatic Fallback
+// -----------------------------------------------------------------------------
+interface RuntimeProviderState {
+  activeProvider?: AdapterKind;
+  activeModelName?: string;
+  fallbackActive: boolean;
+  fallbackReason?: string;
+  lastFallbackAt?: string;
+  lastOpenRouter?: ProviderConnectionStatus;
+  lastGroq?: ProviderConnectionStatus;
+}
+
+const runtimeProviderState: RuntimeProviderState = {
+  fallbackActive: false,
+};
+
+function getAdapterDisplayLabel(kind: AdapterKind): string {
+  return getModelAdapter(kind).label;
+}
+
+function recordProviderExecution(params: {
+  adapter: AdapterKind;
+  modelName: string;
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+}): void {
+  runtimeProviderState.activeProvider = params.adapter;
+  runtimeProviderState.activeModelName = params.modelName;
+  runtimeProviderState.fallbackActive = params.fallbackUsed;
+  if (params.fallbackUsed) {
+    runtimeProviderState.fallbackReason = params.fallbackReason;
+    runtimeProviderState.lastFallbackAt = new Date().toISOString();
+  } else {
+    runtimeProviderState.fallbackReason = undefined;
+  }
+}
+
+export function resetRuntimeProviderStateForTests(): void {
+  runtimeProviderState.activeProvider = undefined;
+  runtimeProviderState.activeModelName = undefined;
+  runtimeProviderState.fallbackActive = false;
+  runtimeProviderState.fallbackReason = undefined;
+  runtimeProviderState.lastFallbackAt = undefined;
+  runtimeProviderState.lastOpenRouter = undefined;
+  runtimeProviderState.lastGroq = undefined;
+  groqModelsCache = null;
+  inferenceProbeCache.clear();
+}
+
+export function isFallbackEligibleError(
+  err: unknown,
+  tokensEmitted: boolean,
+  externalSignal?: AbortSignal
+): { eligible: boolean; reason?: string; status?: number } {
+  if (externalSignal?.aborted) {
+    return { eligible: false };
+  }
+  if (tokensEmitted) {
+    return { eligible: false };
+  }
+  if (err instanceof ProviderHttpError) {
+    if (err.retryableForFallback) {
+      return {
+        eligible: true,
+        status: err.status,
+        reason: `OpenRouter returned HTTP ${err.status}`,
+      };
+    }
+    return { eligible: false, status: err.status };
+  }
+  if (err instanceof Error) {
+    const msg = err.message;
+    if (
+      /rejected authentication|HTTP 400|HTTP 401|HTTP 402|HTTP 403|HTTP 404|HTTP 422|ENGINE_UNCONFIGURED|Blocked paid model/i.test(
+        msg
+      )
+    ) {
+      return { eligible: false };
+    }
+    const statusMatch = msg.match(/\bHTTP (429|502|503|504)\b/i);
+    if (statusMatch) {
+      const status = Number(statusMatch[1]);
+      return {
+        eligible: true,
+        status,
+        reason: `OpenRouter returned HTTP ${status}`,
+      };
+    }
+    if (/upstream did not respond|ECONNRESET|ETIMEDOUT|EAI_AGAIN/i.test(msg)) {
+      return {
+        eligible: true,
+        status: 504,
+        reason: 'OpenRouter temporary connection timeout',
+      };
+    }
+  }
+  return { eligible: false };
+}
+
+export interface FallbackInferenceOptions {
+  messages: InferenceMessage[];
+  stream: boolean;
+  signal?: AbortSignal;
+  onToken?: (token: string) => void;
+  onFallback?: (info: {
+    fromAdapter: AdapterKind;
+    toAdapter: 'groq_free';
+    toModelName: string;
+    reason: string;
+  }) => void;
+}
+
+export interface FallbackInferenceResult {
+  text: string;
+  activeAdapter: AdapterKind;
+  activeModelName: string;
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+}
+
+export async function resolveVerifiedGroqModelForConfig(
+  preferredModel?: string,
+  options?: { force?: boolean; signal?: AbortSignal }
+): Promise<{ modelName: string; availableModels: string[] }> {
+  const discovery = await fetchVerifiedGroqModels({
+    endpoint: GROQ_OPENAI_BASE_URL,
+    force: options?.force,
+    signal: options?.signal,
+  });
+  if (!discovery.ok || discovery.models.length === 0) {
+    throw new ProviderHttpError({
+      message: discovery.message || 'Unable to verify available Groq models via /v1/models.',
+      status: discovery.status ?? 503,
+      adapter: 'groq_free',
+      modelName: (preferredModel || '').trim(),
+    });
+  }
+  const picked = pickVerifiedGroqModel(discovery.models, preferredModel);
+  if (!picked.model) {
+    throw new Error('No active chat model was found on your Groq account.');
+  }
+  return { modelName: picked.model, availableModels: discovery.models };
+}
+
+export async function runInferenceWithFallback(
+  config: EngineConfigStored,
+  options: FallbackInferenceOptions
+): Promise<FallbackInferenceResult> {
+  const primaryAdapter = getModelAdapter(config.adapter);
+  let tokensEmitted = false;
+  const startedAt = Date.now();
+
+  try {
+    const text = options.stream
+      ? await primaryAdapter.streamChat(config, {
+          messages: options.messages,
+          signal: options.signal,
+          onToken: (token) => {
+            if (token) tokensEmitted = true;
+            options.onToken?.(token);
+          },
+        })
+      : await primaryAdapter.completeChat(config, {
+          messages: options.messages,
+          signal: options.signal,
+        });
+
+    recordProviderExecution({
+      adapter: config.adapter,
+      modelName: config.modelName || 'default',
+      fallbackUsed: false,
+    });
+
+    return {
+      text,
+      activeAdapter: config.adapter,
+      activeModelName: config.modelName || 'default',
+      fallbackUsed: false,
+    };
+  } catch (primaryErr) {
+    const fallbackCheck = isFallbackEligibleError(primaryErr, tokensEmitted, options.signal);
+    const canTryGroq =
+      config.adapter === 'openrouter_free' &&
+      config.groqFallbackEnabled !== false &&
+      fallbackCheck.eligible &&
+      Boolean(resolveAdapterApiKey('groq_free'));
+
+    if (!canTryGroq) {
+      throw primaryErr;
+    }
+
+    const reason = fallbackCheck.reason || 'OpenRouter temporarily unavailable';
+    const preferredGroqModel = (config.groqModelName || process.env.GROQ_MODEL || '').trim();
+
+    let resolvedGroq: { modelName: string; availableModels: string[] };
+    try {
+      resolvedGroq = await resolveVerifiedGroqModelForConfig(preferredGroqModel, {
+        signal: options.signal,
+      });
+    } catch (groqDiscoveryErr) {
+      const discoveryMsg =
+        groqDiscoveryErr instanceof Error ? groqDiscoveryErr.message : String(groqDiscoveryErr);
+      const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+      throw new Error(`${primaryMsg} Groq fallback unavailable: ${discoveryMsg}`);
+    }
+
+    const groqAdapter = getModelAdapter('groq_free');
+    const elapsedMs = Date.now() - startedAt;
+    const remainingBudgetMs = Math.min(Math.max(config.timeoutMs - elapsedMs, 15000), 60000);
+    const groqConfig: EngineConfigStored = {
+      ...config,
+      adapter: 'groq_free',
+      endpoint: GROQ_OPENAI_BASE_URL,
+      modelName: resolvedGroq.modelName,
+      timeoutMs: remainingBudgetMs,
+    };
+
+    options.onFallback?.({
+      fromAdapter: config.adapter,
+      toAdapter: 'groq_free',
+      toModelName: resolvedGroq.modelName,
+      reason,
+    });
+
+    try {
+      const text = options.stream
+        ? await groqAdapter.streamChat(groqConfig, {
+            messages: options.messages,
+            signal: options.signal,
+            onToken: (token) => {
+              options.onToken?.(token);
+            },
+          })
+        : await groqAdapter.completeChat(groqConfig, {
+            messages: options.messages,
+            signal: options.signal,
+          });
+
+      recordProviderExecution({
+        adapter: 'groq_free',
+        modelName: resolvedGroq.modelName,
+        fallbackUsed: true,
+        fallbackReason: reason,
+      });
+
+      return {
+        text,
+        activeAdapter: 'groq_free',
+        activeModelName: resolvedGroq.modelName,
+        fallbackUsed: true,
+        fallbackReason: reason,
+      };
+    } catch (groqErr) {
+      const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+      const groqMsg = groqErr instanceof Error ? groqErr.message : String(groqErr);
+      throw new Error(`${primaryMsg} Automatic Groq fallback (${resolvedGroq.modelName}) also failed: ${groqMsg}`);
+    }
+  }
+}
+
+function buildUnprobedStatus(
+  provider: 'openrouter_free' | 'groq_free',
+  config: EngineConfigStored
+): ProviderConnectionStatus {
+  const hasKey = Boolean(resolveAdapterApiKey(provider));
+  const isOr = provider === 'openrouter_free';
+  const configuredModel = isOr
+    ? config.adapter === 'openrouter_free'
+      ? config.modelName
+      : 'nvidia/nemotron-3.5-lightning:free'
+    : (config.groqModelName || process.env.GROQ_MODEL || '').trim();
+  const endpoint = isOr
+    ? config.adapter === 'openrouter_free' && config.endpoint
+      ? config.endpoint
+      : OPENROUTER_DEFAULT_ENDPOINT
+    : GROQ_OPENAI_BASE_URL;
+
+  return {
+    provider,
+    label: isOr ? 'OpenRouter (:free)' : 'Groq Free Tier',
+    role: isOr ? 'primary' : 'secondary',
+    configured: isOr ? config.adapter === 'openrouter_free' || hasKey : hasKey,
+    connected: false,
+    endpointReachable: false,
+    hasApiKey: hasKey,
+    envVarName: isOr ? 'OPENROUTER_API_KEY' : 'GROQ_API_KEY',
+    endpoint,
+    modelName: configuredModel,
+    latencyMs: null,
+    availableModels: isOr ? OPENROUTER_FREE_CODING_MODELS : groqModelsCache?.models ?? [],
+    message: hasKey
+      ? `Ready (${isOr ? 'OPENROUTER_API_KEY' : 'GROQ_API_KEY'} configured). Click Test Connection to verify live.`
+      : `Missing ${isOr ? 'OPENROUTER_API_KEY' : 'GROQ_API_KEY'} in server environment variables.`,
+    checkedAt: null,
+  };
+}
+
+function toProviderStatus(
+  provider: 'openrouter_free' | 'groq_free',
+  health: EngineHealthResult,
+  configuredPreference?: string
+): ProviderConnectionStatus {
+  return {
+    provider,
+    label: provider === 'openrouter_free' ? 'OpenRouter (:free)' : 'Groq Free Tier',
+    role: provider === 'openrouter_free' ? 'primary' : 'secondary',
+    configured: health.configured,
+    connected: health.connected,
+    endpointReachable: health.endpointReachable,
+    hasApiKey: health.hasApiKey,
+    envVarName: provider === 'openrouter_free' ? 'OPENROUTER_API_KEY' : 'GROQ_API_KEY',
+    endpoint: health.endpoint,
+    modelName: configuredPreference ?? health.modelName,
+    resolvedModelName: health.modelName,
+    latencyMs: health.latencyMs,
+    availableModels: health.availableModels,
+    message: health.message,
+    checkedAt: health.checkedAt,
+  };
+}
+
+export function updateCachedProviderHealth(health: EngineHealthResult): void {
+  if (health.adapter === 'openrouter_free') {
+    runtimeProviderState.lastOpenRouter = toProviderStatus('openrouter_free', health);
+    if (health.connected && runtimeProviderState.fallbackActive) {
+      runtimeProviderState.fallbackActive = false;
+      runtimeProviderState.fallbackReason = undefined;
+      runtimeProviderState.activeProvider = 'openrouter_free';
+      runtimeProviderState.activeModelName = health.modelName;
+    }
+  } else if (health.adapter === 'groq_free') {
+    runtimeProviderState.lastGroq = toProviderStatus('groq_free', health);
+  }
+}
+
+export function getProvidersOverview(config: EngineConfigStored): EngineProvidersOverview {
+  const openrouter = runtimeProviderState.lastOpenRouter
+    ? {
+        ...runtimeProviderState.lastOpenRouter,
+        hasApiKey: Boolean(resolveAdapterApiKey('openrouter_free')),
+      }
+    : buildUnprobedStatus('openrouter_free', config);
+  const groq = runtimeProviderState.lastGroq
+    ? {
+        ...runtimeProviderState.lastGroq,
+        hasApiKey: Boolean(resolveAdapterApiKey('groq_free')),
+        modelName: (config.groqModelName || process.env.GROQ_MODEL || '').trim(),
+      }
+    : buildUnprobedStatus('groq_free', config);
+
+  const activeProvider = runtimeProviderState.fallbackActive
+    ? 'groq_free'
+    : runtimeProviderState.activeProvider || config.adapter;
+  const activeModelName = runtimeProviderState.fallbackActive
+    ? runtimeProviderState.activeModelName || groq.resolvedModelName || groq.modelName || 'auto'
+    : runtimeProviderState.activeModelName || config.modelName;
+
+  return {
+    activeProvider,
+    activeProviderLabel: getAdapterDisplayLabel(activeProvider),
+    activeModelName,
+    fallbackEnabled: config.groqFallbackEnabled !== false,
+    fallbackActive: runtimeProviderState.fallbackActive,
+    fallbackReason: runtimeProviderState.fallbackReason,
+    lastFallbackAt: runtimeProviderState.lastFallbackAt,
+    openrouter,
+    groq,
+  };
+}
+
+export async function testProviderConnections(
+  config: EngineConfigStored,
+  target: 'openrouter' | 'groq' | 'all',
+  options?: {
+    openrouterEndpoint?: string;
+    openrouterModel?: string;
+    groqModel?: string;
+    force?: boolean;
+  }
+): Promise<{
+  overview: EngineProvidersOverview;
+  tested: ProviderConnectionStatus;
+}> {
+  const force = options?.force ?? true;
+  let lastTested: ProviderConnectionStatus | null = null;
+
+  if (target === 'openrouter' || target === 'all') {
+    const orConfig: EngineConfigStored = {
+      ...config,
+      adapter: 'openrouter_free',
+      endpoint:
+        options?.openrouterEndpoint?.trim() ||
+        (config.adapter === 'openrouter_free' && config.endpoint
+          ? config.endpoint
+          : OPENROUTER_DEFAULT_ENDPOINT),
+      modelName:
+        options?.openrouterModel?.trim() ||
+        (config.adapter === 'openrouter_free' && config.modelName
+          ? config.modelName
+          : 'nvidia/nemotron-3.5-lightning:free'),
+    };
+    const health = await getModelAdapter('openrouter_free').healthCheck(orConfig, { force });
+    updateCachedProviderHealth(health);
+    lastTested = runtimeProviderState.lastOpenRouter!;
+  }
+
+  if (target === 'groq' || target === 'all') {
+    const preferredGroq = (
+      options?.groqModel !== undefined
+        ? options.groqModel
+        : config.groqModelName || process.env.GROQ_MODEL || ''
+    ).trim();
+    const groqConfig: EngineConfigStored = {
+      ...config,
+      adapter: 'groq_free',
+      endpoint: GROQ_OPENAI_BASE_URL,
+      modelName: preferredGroq,
+    };
+    const health = await getModelAdapter('groq_free').healthCheck(groqConfig, { force });
+    const status = toProviderStatus('groq_free', health, preferredGroq);
+    runtimeProviderState.lastGroq = status;
+    lastTested = status;
+  }
+
+  const overview = getProvidersOverview(config);
+  return {
+    overview,
+    tested: lastTested ?? overview.openrouter,
+  };
+}
+
 export function listAdapterMetadata() {
+  const liveGroqModels = groqModelsCache?.models ?? [];
   return [
     {
       kind: 'openrouter_free' as AdapterKind,
@@ -1362,7 +2159,7 @@ export function listAdapterMetadata() {
       hosting: 'Genuinely Free Tier · Primary Recommended',
       envVarName: 'OPENROUTER_API_KEY',
       tokenUrl: 'https://openrouter.ai/keys',
-      defaultEndpoint: 'https://openrouter.ai/api/v1',
+      defaultEndpoint: OPENROUTER_DEFAULT_ENDPOINT,
       defaultModel: 'nvidia/nemotron-3.5-lightning:free',
       recommendedModels: OPENROUTER_FREE_CODING_MODELS,
       protocol: 'Strict :free Tier Only (/v1/chat/completions)',
@@ -1372,15 +2169,15 @@ export function listAdapterMetadata() {
     {
       kind: 'groq_free' as AdapterKind,
       label: 'Groq Free Tier',
-      hosting: 'Genuinely Free Tier · Ultra-Fast LPU',
+      hosting: 'Secondary Automatic Fallback · Ultra-Fast LPU',
       envVarName: 'GROQ_API_KEY',
       tokenUrl: 'https://console.groq.com/keys',
-      defaultEndpoint: 'https://api.groq.com/openai/v1',
-      defaultModel: 'qwen/qwen3-32b',
-      recommendedModels: GROQ_FREE_CODING_MODELS,
-      protocol: 'Groq Free OpenAI-Compatible (/v1/chat/completions)',
+      defaultEndpoint: GROQ_OPENAI_BASE_URL,
+      defaultModel: '',
+      recommendedModels: liveGroqModels,
+      protocol: 'Groq Official OpenAI-Compatible (/openai/v1/chat/completions)',
       description:
-        'No-card free LPU inference with high token speed for Qwen3-32B, GPT-OSS-120B, and Llama-3.3-70B.',
+        'Secondary free-tier fallback on OpenRouter HTTP 429 / 502 / 503 / 504. Available models are verified live from Groq /openai/v1/models.',
     },
     {
       kind: 'huggingface' as AdapterKind,

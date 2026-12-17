@@ -49,6 +49,10 @@ export interface EngineConfigPublic {
   requiresApiKey: boolean;
   envVarName: string;
   keySource: 'env' | 'none';
+  groqFallbackEnabled?: boolean;
+  groqModelName?: string;
+  hasGroqApiKey?: boolean;
+  groqEndpoint?: string;
   systemPrompt: string;
   maxContextTokens: number;
   ragEnabledByDefault: boolean;
@@ -63,6 +67,8 @@ export interface EngineConfigStored {
   adapter: AdapterKind;
   endpoint: string;
   modelName: string;
+  groqFallbackEnabled?: boolean;
+  groqModelName?: string;
   systemPrompt: string;
   maxContextTokens: number;
   ragEnabledByDefault: boolean;
@@ -87,6 +93,36 @@ export interface EngineHealthResult {
   availableModels: string[];
   message: string;
   checkedAt: string;
+}
+
+export interface ProviderConnectionStatus {
+  provider: 'openrouter_free' | 'groq_free';
+  label: string;
+  role: 'primary' | 'secondary';
+  configured: boolean;
+  connected: boolean;
+  endpointReachable: boolean;
+  hasApiKey: boolean;
+  envVarName: 'OPENROUTER_API_KEY' | 'GROQ_API_KEY';
+  endpoint: string;
+  modelName: string;
+  resolvedModelName?: string;
+  latencyMs: number | null;
+  availableModels: string[];
+  message: string;
+  checkedAt: string | null;
+}
+
+export interface EngineProvidersOverview {
+  activeProvider: AdapterKind;
+  activeProviderLabel: string;
+  activeModelName: string;
+  fallbackEnabled: boolean;
+  fallbackActive: boolean;
+  fallbackReason?: string;
+  lastFallbackAt?: string;
+  openrouter: ProviderConnectionStatus;
+  groq: ProviderConnectionStatus;
 }
 
 export interface RetrievedChunk {
